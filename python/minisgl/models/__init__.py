@@ -7,6 +7,10 @@ from .weight import load_hf_weight
 
 def create_model(model_path: str, model_config: ModelConfig) -> BaseLLMModel:
     model_name = model_config.model_type
+    if model_name == "glm5_next":
+        from .glm5_flash import Glm5FlashForCausalLM
+
+        return Glm5FlashForCausalLM(model_config)
     if model_name == "llama":
         from .llama import LlamaForCausalLM
 
