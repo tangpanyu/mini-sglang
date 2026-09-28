@@ -6,12 +6,12 @@ from .weight import load_hf_weight
 
 
 def create_model(model_path: str, model_config: ModelConfig) -> BaseLLMModel:
-    model_name = model_path.lower()
-    if "llama" in model_name:
+    model_name = model_config.model_type
+    if model_name == "llama":
         from .llama import LlamaForCausalLM
 
         return LlamaForCausalLM(model_config)
-    elif "qwen3" in model_name:
+    elif model_name == "qwen3":
         from .qwen3 import Qwen3ForCausalLM
 
         return Qwen3ForCausalLM(model_config)

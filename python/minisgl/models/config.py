@@ -28,12 +28,24 @@ class ModelConfig:
     rotary_config: RotaryConfig
     hidden_act: str
     tie_word_embeddings: bool
+    model_type: str = "llama"
+
+    @property
+    def max_position_embeddings(self) -> int:
+        return self.rotary_config.max_position
 
     @classmethod
     def from_hf(cls, config: LlamaConfig) -> ModelConfig:
+        if getattr(config, "model_type", "") in ("glm5_next", "glm5_next_text", "glm5_flash_tiny"):
+            from .glm_config import GlmConfig
+
+            return GlmConfig.from_hf(config)
         num_kv_heads = getattr(config, "num_key_value_heads", config.num_attention_heads)
         head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
         tie_word_embeddings = getattr(config, "tie_word_embeddings", False)
+        # Transformers 5 normalizes legacy rope_theta/rope_scaling JSON into
+        # rope_parameters. Mini's default path expects scaling=None.
+        rope = dict(config.rope_parameters)
         return cls(
             num_layers=config.num_hidden_layers,
             num_qo_heads=config.num_attention_heads,
@@ -45,11 +57,12 @@ class ModelConfig:
             hidden_act=config.hidden_act,
             rms_norm_eps=config.rms_norm_eps,
             tie_word_embeddings=tie_word_embeddings,
+            model_type=getattr(config, "model_type", "llama"),
             rotary_config=RotaryConfig(
                 head_dim=head_dim,
                 rotary_dim=head_dim,
                 max_position=config.max_position_embeddings,
-                base=config.rope_theta,
-                scaling=getattr(config, "rope_scaling", None),
+                base=rope["rope_theta"],
+                scaling=rope if rope["rope_type"] != "default" else None,
             ),
         )
