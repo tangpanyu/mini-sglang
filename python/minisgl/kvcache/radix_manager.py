@@ -99,31 +99,32 @@ class RadixCacheManager(BaseCacheManager):
         node = handle.node
         if unlock:
             while not node.is_root():
-                node = node.parent
                 node.ref_count -= 1
-                assert node.ref_count > 0
+                assert node.ref_count >= 0
                 if node.ref_count == 0:
                     self.evictable_size += node.length
                     self.protected_size -= node.length
+                node = node.parent
         else:
             while not node.is_root():
-                node = node.parent
                 if node.ref_count == 0:
                     self.evictable_size -= node.length
                     self.protected_size += node.length
                 node.ref_count += 1
+                node = node.parent
 
     def match_prefix(self, input_ids: torch.Tensor) -> Tuple[RadixCacheHandle, torch.Tensor]:
         node, prefix_len = self._walk(input_ids)
         if prefix_len == 0:
             assert node.is_root() and node is self.root_node and prefix_len == 0
             return RadixCacheHandle(prefix_len, node), self.empty_tensor
+        matched_node = node
         value_list: List[torch.Tensor] = []
         while not node.is_root():
             value_list.append(node.value)
             node = node.parent
         value_list.reverse()
-        return RadixCacheHandle(prefix_len, node), torch.cat(value_list)
+        return RadixCacheHandle(prefix_len, matched_node), torch.cat(value_list)
 
     def insert_prefix(self, input_ids: torch.Tensor, indices: torch.Tensor) -> int:
         node, prefix_len = self._walk(input_ids)
@@ -165,9 +166,9 @@ class RadixCacheManager(BaseCacheManager):
     def evict(self, size: int) -> torch.Tensor:
         if size == 0:
             return self.empty_tensor
-        assert (
-            size <= self.evictable_size
-        ), f"Cannot evict {size}, only {self.evictable_size} is evictable"
+        assert size <= self.evictable_size, (
+            f"Cannot evict {size}, only {self.evictable_size} is evictable"
+        )
 
         leave_nodes = self._collect_leave_nodes_for_evict()
         heapq.heapify(leave_nodes)
@@ -175,9 +176,9 @@ class RadixCacheManager(BaseCacheManager):
         evicted_size = 0
 
         while evicted_size < size:
-            assert (
-                leave_nodes
-            ), f"Cannot evict enough cache, need {size}, only {evicted_size} evicted"
+            assert leave_nodes, (
+                f"Cannot evict enough cache, need {size}, only {evicted_size} evicted"
+            )
             node = heapq.heappop(leave_nodes)
             assert node.ref_count == 0 and node.is_leaf() and not node.is_root()
             evicted_size += node.length
@@ -207,7 +208,9 @@ class RadixCacheManager(BaseCacheManager):
         return leave_nodes
 
     def reset(self) -> None:
-        raise NotImplementedError("RadixManager.reset is not implemented")
+        if self.protected_size:
+            raise RuntimeError("Cannot reset a cache with live requests")
+        self.evict(self.evictable_size)
 
     @property
     def size_info(self) -> SizeInfo:
@@ -217,4 +220,21 @@ class RadixCacheManager(BaseCacheManager):
         )
 
     def check_integrity(self) -> None:
-        pass
+        protected = evictable = 0
+        nodes = list(self.root_node.children.values())
+        values = []
+        while nodes:
+            node = nodes.pop()
+            assert node.length > 0 and node.ref_count >= 0
+            assert node.parent.children[int(node._key[0])] is node
+            assert node.length == len(node.value)
+            if node.ref_count:
+                protected += node.length
+            else:
+                evictable += node.length
+            values.append(node.value)
+            nodes.extend(node.children.values())
+        assert (evictable, protected) == (self.evictable_size, self.protected_size)
+        if values:
+            slots = torch.cat(values)
+            assert slots.unique().numel() == slots.numel(), "Duplicate physical token slots"
