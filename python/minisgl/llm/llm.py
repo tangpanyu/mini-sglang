@@ -30,7 +30,7 @@ class LLM(Scheduler):
     def __init__(self, model_path: str, dtype: torch.dtype = torch.bfloat16, **kwargs):
         config = SchedulerConfig(
             model_path=model_path,
-            tp_info=DistributedInfo(0, 1),
+            tp_info=kwargs.pop("tp_info", DistributedInfo(0, 1)),
             dtype=dtype,
             offline_mode=True,
             **kwargs,
@@ -72,8 +72,7 @@ class LLM(Scheduler):
         for msg in reply.data:
             assert isinstance(msg, DetokenizeMsg)
             status = self.status_map[msg.uid]
-            if not msg.finished:
-                status.output_ids.append(msg.next_token)
+            status.output_ids.append(msg.next_token)
 
     def generate(
         self,
