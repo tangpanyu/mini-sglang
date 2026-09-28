@@ -179,7 +179,7 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
         "--attn",
         type=str,
         default=ServerArgs.attention_backend,
-        choices=["fa3", "fi"],
+        choices=["auto", "fa3", "fi", "reference", "native"],
         help="The attention backend to use. If two backends are specified,"
         " the first one is used for prefill and the second one for decode.",
     )
@@ -199,6 +199,8 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
 
     # Parse arguments
+    parser.add_argument("--max-mamba-cache-size", type=int, default=None)
+    parser.add_argument("--mamba-track-interval", type=int, default=64)
     kwargs = parser.parse_args(args).__dict__.copy()
 
     # resolve some arguments

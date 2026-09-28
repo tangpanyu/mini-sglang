@@ -6,6 +6,10 @@ from .weight import load_hf_weight
 
 
 def create_model_runner(config, device):
+    if config.model_config.model_type == "glm5_next":
+        from .glm_runtime import GlmModelRunner
+
+        return GlmModelRunner(config, device)
     if config.model_config.model_type in ("llama", "qwen3"):
         from minisgl.engine.model_runner import ModelRunner
 

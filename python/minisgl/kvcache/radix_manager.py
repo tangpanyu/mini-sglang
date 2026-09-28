@@ -20,6 +20,7 @@ class RadixTreeNode:
         self.uuid = RadixTreeNode.counter
         RadixTreeNode.counter += 1
         self.timestamp = tic or time.monotonic_ns()
+        self.checkpoint = None
 
         # these fields should be updated later
         self._key: torch.Tensor
@@ -183,6 +184,7 @@ class RadixCacheManager(BaseCacheManager):
             assert node.ref_count == 0 and node.is_leaf() and not node.is_root()
             evicted_size += node.length
             evicted_indices.append(node.value)
+            self.on_evict(node)
             self.evictable_size -= node.length
             parent = node.parent
             del parent.children[int(node._key[0].item())]
@@ -211,6 +213,9 @@ class RadixCacheManager(BaseCacheManager):
         if self.protected_size:
             raise RuntimeError("Cannot reset a cache with live requests")
         self.evict(self.evictable_size)
+
+    def on_evict(self, node: RadixTreeNode) -> None:
+        """Hybrid managers override this to release checkpoint resources."""
 
     @property
     def size_info(self) -> SizeInfo:
