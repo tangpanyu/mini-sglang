@@ -28,6 +28,8 @@ class EngineConfig:
     use_pynccl: bool = True
     max_seq_len_override: int | None = None
     num_page_override: int | None = None  # if not None, will override the number of pages
+    max_mamba_cache_size: int | None = None
+    mamba_track_interval: int = 64
 
     @cached_property
     def hf_config(self):
@@ -43,7 +45,7 @@ class EngineConfig:
     def max_seq_len(self) -> int:
         if self.max_seq_len_override is not None:
             return self.max_seq_len_override
-        return self.model_config.rotary_config.max_position
+        return self.model_config.max_position_embeddings
 
     @property
     def max_forward_len(self) -> int:

@@ -6,16 +6,71 @@ import torch
 from minisgl.kvcache import BaseCacheHandle, create_cache_manager
 
 if TYPE_CHECKING:
+    from minisgl.core import Req
+
     from .utils import PendingReq
 
 
 class CacheManager:
+    """Scheduler-facing token allocation and request cache lifecycle.
+
+    Subclasses own extra state: admission probes may evict unlocked cache, but
+    do not allocate a request. alloc_req_state must roll back on failure;
+    free_req_state handles a failed admission before bind_req. Once bound,
+    cache_finished_req or abort releases the request. Unfinished publication
+    must leave req.cache_handle protecting exactly the tree-owned prefix.
+    """
+    chunk_size = 1
+
     def __init__(self, device: torch.device, num_pages: int, type: str):
         # TODO: support page_size > 1
         self._free_slots = torch.arange(num_pages, dtype=torch.int32, device=device)
         self.device = device
         self.manager = create_cache_manager(device=device, type=type)
         self.num_pages = num_pages
+        self.active: dict[int, Req] = {}
+
+    def can_admit(self) -> bool:
+        return True
+
+    def can_allocate(self, req, handle) -> bool:
+        return True
+
+    def alloc_req_state(self, handle, max_length):
+        """Return an opaque request-owned handle; ordinary token KV needs none."""
+        return None
+
+    def free_req_state(self, state) -> None:
+        pass
+
+    def bind_req(self, req) -> None:
+        # ChunkedReq is reconstructed; uid and the resource handle stay stable.
+        self.active[req.uid] = req
+
+    def prefill_chunk_size(self, handle, cached_len, remain_len, budget):
+        return min(remain_len, budget)
+
+    def prepare_req(self, req) -> None:
+        pass
+
+    def cache_unfinished_req(self, req, page_table) -> None:
+        # Ordinary Mini token-KV caching retains its original finish-only policy.
+        pass
+
+    def cache_finished_req(self, req, page_table) -> None:
+        self.free_and_cache_finished_req(
+            req.cache_handle,
+            req.host_ids[: req.cached_len],
+            page_table[req.table_idx, : req.cached_len],
+        )
+        self.active.pop(req.uid, None)
+
+    def abort(self, req, page_table) -> None:
+        self._free(
+            page_table[req.table_idx, req.cache_handle.cached_len : req.kv_allocated_len].clone()
+        )
+        self.unlock(req.cache_handle)
+        self.active.pop(req.uid, None)
 
     def _free(self, indices: torch.Tensor) -> None:
         if len(indices) > 0:

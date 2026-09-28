@@ -30,6 +30,7 @@ class Req:
         uid: int,
         sampling_params: SamplingParams,
         cache_handle: BaseCacheHandle,
+        kv: object | None = None,
     ) -> None:
         assert input_ids.is_cpu
 
@@ -41,6 +42,10 @@ class Req:
         self.uid = uid
         self.sampling_params = sampling_params
         self.cache_handle = cache_handle
+        # SGLang's Req.kv role: additional request-owned pool state. Scheduler
+        # carries it across chunks; only the selected model/cache interprets it.
+        self.kv = kv
+        self.kv_allocated_len = cached_len
 
         assert 0 <= self.cached_len < self.device_len <= self.max_device_len
 

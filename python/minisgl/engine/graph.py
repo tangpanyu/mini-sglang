@@ -146,6 +146,9 @@ class GraphRunner:
         gc.collect()
 
     def pad_batch(self, batch: Batch) -> int:
+        if not self.can_use_cuda_graph(batch):
+            batch.padded_reqs = batch.reqs
+            return 0
         padded_size = (  # choose the first available batch size
             next(bs for bs in self.graph_bs_list if bs >= batch.size)
             if self.can_use_cuda_graph(batch)

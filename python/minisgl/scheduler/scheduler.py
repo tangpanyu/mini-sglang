@@ -17,7 +17,6 @@ from minisgl.message import (
 from minisgl.utils import init_logger
 from transformers import AutoTokenizer
 
-from .cache import CacheManager
 from .config import SchedulerConfig
 from .decode import DecodeManager
 from .io import SchedulerIOMixin
@@ -93,7 +92,9 @@ class Scheduler(SchedulerIOMixin):
 
         # initialize other managers
         self.table_manager = TableManager(config.max_running_req, self.engine.page_table)
-        self.cache_manager = CacheManager(self.device, self.engine.num_pages, config.cache_type)
+        self.cache_manager = self.engine.model_runner.build_kv_cache(
+            self.engine.num_pages, self.engine.kv_cache
+        )
         self.decode_manager = DecodeManager()
         self.prefill_manager = PrefillManager(
             self.cache_manager, self.table_manager, self.decode_manager
@@ -101,8 +102,11 @@ class Scheduler(SchedulerIOMixin):
 
         self.tp_info = config.tp_info
         self.finished_reqs: Set[Req] = set()
-        self.tokenizer = AutoTokenizer.from_pretrained(config.model_path)
+        self.tokenizer = AutoTokenizer.from_pretrained(config.model_path, use_fast=True)
         self.eos_token_id = self.tokenizer.eos_token_id
+        raw = config.hf_config.to_dict()
+        eos = raw.get("text_config", raw).get("eos_token_id", self.eos_token_id)
+        self.eos_token_ids = set(eos if isinstance(eos, list) else [eos])
         self.page_table = self.engine.page_table
         self.token_pool = self.table_manager.token_pool
         self.prefill_budget = config.max_extend_tokens
@@ -124,10 +128,12 @@ class Scheduler(SchedulerIOMixin):
             next_token_id = next_tokens_cpu[i]
             req.append_host(next_token_id.unsqueeze(0))
             next_token = int(next_token_id.item())
-            finished = req.remain_len <= 0
+            # With overlap, device_len may already include the following batch.
+            # Retire against delivered host tokens, not that speculative advance.
+            finished = len(req.host_ids) >= req.max_device_len
             if not req.sampling_params.ignore_eos:
-                finished |= next_token == self.eos_token_id
-            if req.device_len >= max_seq_len - 1:
+                finished |= next_token in self.eos_token_ids
+            if len(req.host_ids) >= max_seq_len - 1:
                 finished = True
                 logger.warning_rank0(f"Request {req.uid} reached {max_seq_len = }, dropped.")
             reply.data.append(DetokenizeMsg(uid=req.uid, next_token=next_token, finished=finished))
@@ -140,13 +146,9 @@ class Scheduler(SchedulerIOMixin):
 
         # free resources for finished but not ongoing reqs
         ongoing_reqs = ongoing_data[0].batch.reqs if ongoing_data else []
-        for req in self.finished_reqs.difference(ongoing_reqs):
+        for req in sorted(self.finished_reqs.difference(ongoing_reqs), key=lambda req: req.uid):
+            self.cache_manager.cache_finished_req(req, self.page_table)
             self.table_manager.free(req.table_idx)
-            self.cache_manager.free_and_cache_finished_req(
-                req.cache_handle,
-                req.host_ids[: req.cached_len],
-                self.page_table[req.table_idx, : req.cached_len],
-            )
 
         # keep only ongoing reqs in the finished set
         self.finished_reqs.intersection_update(ongoing_reqs)
@@ -178,6 +180,8 @@ class Scheduler(SchedulerIOMixin):
             raise NotImplementedError
 
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
+        for req in batch.reqs:
+            self.cache_manager.prepare_req(req)
         needed_size = sum(r.extend_len for r in batch.reqs)
         batch.out_loc = self.cache_manager.allocate(needed_size)
         # NOTE: Pad the batch if needed
@@ -192,6 +196,8 @@ class Scheduler(SchedulerIOMixin):
         )
         # NOTE: write out_loc to page_table before `prepare_metadata`
         self.page_table.view(-1)[load_indices] = batch.out_loc
+        for req in batch.reqs:
+            req.kv_allocated_len = req.device_len
         self.engine.attn_backend.prepare_metadata(batch)
         return ForwardInput(
             batch=batch,
@@ -219,6 +225,8 @@ class Scheduler(SchedulerIOMixin):
         self._load_token_ids(forward_input)
         batch, sample_args = forward_input.batch, forward_input.sample_args
         forward_output = self.engine.forward_batch(batch, sample_args)
+        for req in batch.reqs:
+            self.cache_manager.cache_unfinished_req(req, self.page_table)
         self._write_token_ids(forward_input, forward_output)
         self.decode_manager.add_reqs(forward_input.batch.reqs)
         return forward_output
@@ -258,16 +266,24 @@ class Scheduler(SchedulerIOMixin):
         for msg in self.receive_msg(blocking=blocking):
             self._process_one_msg(msg)
 
-        forward_input = self._schedule_next_batch()
-        ongoing_data = None
-        if forward_input is not None:
-            ongoing_data = (forward_input, self._forward(forward_input))
-
-        self._process_last_data(ongoing_data, None)
+        try:
+            forward_input = self._schedule_next_batch()
+            ongoing_data = None
+            if forward_input is not None:
+                ongoing_data = (forward_input, self._forward(forward_input))
+            self._process_last_data(ongoing_data, None)
+        except Exception:
+            for req in list(self.cache_manager.active.values()):
+                self.cache_manager.abort(req, self.page_table)
+                self.table_manager.free(req.table_idx)
+            self.decode_manager.running_reqs.clear()
+            self.prefill_manager.pending_list.clear()
+            self.finished_reqs.clear()
+            raise
 
     @torch.inference_mode()
     def run_forever(self) -> NoReturn:
-        if ENV.DISABLE_OVERLAP_SCHEDULING:
+        if not self.engine.model_runner.supports_overlap or ENV.DISABLE_OVERLAP_SCHEDULING:
             with self.engine_stream_ctx:
                 self.engine.stream.wait_stream(self.stream)
                 while True:

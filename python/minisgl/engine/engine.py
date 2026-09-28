@@ -1,16 +1,14 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Dict, NamedTuple, Tuple
+from typing import NamedTuple, Tuple
 
 import torch
-from minisgl.attention import create_attention_backend
 from minisgl.core import Batch, Context, Req, set_global_ctx
 from minisgl.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
-from minisgl.kvcache import create_kvcache
 from minisgl.layers import set_rope_device
-from minisgl.models import create_model, load_hf_weight
-from minisgl.utils import divide_even, init_logger, torch_dtype
+from minisgl.models import create_model_runner
+from minisgl.utils import init_logger
 
 from .config import EngineConfig
 from .graph import GraphRunner, get_free_memory, mem_GB
@@ -40,6 +38,7 @@ class Engine:
 
         assert not torch.cuda.is_initialized()
         self.device = torch.device(f"cuda:{config.tp_info.rank}")
+        self.model_runner = create_model_runner(config, self.device)
         torch.cuda.set_device(self.device)
         self.stream = torch.cuda.Stream()
         torch.cuda.set_stream(self.stream)
@@ -51,30 +50,18 @@ class Engine:
 
         # load model and determine number of pages
         set_rope_device(self.device)
-        with torch.device("meta"), torch_dtype(config.dtype):
-            self.model = create_model(config.model_path, config.model_config)
-        self.model.load_state_dict(self._load_weight_state_dict(config))
-        self.num_pages = self.dummy_page = self._determine_num_pages(init_free_memory, config)
-        self.kv_cache = create_kvcache(
-            num_layers=self.model_config.num_layers,
-            num_kv_heads=self.model_config.num_kv_heads,
-            num_pages=self.num_pages + 1,  # +1 for dummy page
-            head_dim=self.model_config.head_dim,
-            device=self.device,
-            dtype=self.dtype,
+        self.model = self.model_runner.load_model()
+        self.num_pages = self.dummy_page = self.model_runner.profile_max_num_token(
+            init_free_memory, self._sync_get_memory()[1]
         )
+        self.kv_cache = self.model_runner.init_memory_pool(self.num_pages)
         # NOTE: make page table 128 aligned (32 * sizeof(int32) == 128 bytes)
         self.max_seq_len = _align_up_32(min(config.max_seq_len, self.num_pages))
         self.page_table = create_page_table(  # + 1 for dummy request
             (config.max_running_req + 1, self.max_seq_len),
             device=self.device,
         )
-        self.attn_backend = create_attention_backend(
-            config.model_config,
-            self.kv_cache,
-            config.attention_backend,
-            self.page_table,
-        )
+        self.attn_backend = self.model_runner.init_attention_backend(self.kv_cache, self.page_table)
         self.ctx = Context(
             page_size=1,
             kv_cache=self.kv_cache,
@@ -103,8 +90,10 @@ class Engine:
             device=self.device,
             model=self.model,
             attn_backend=self.attn_backend,
-            cuda_graph_bs=config.cuda_graph_bs,
-            cuda_graph_max_bs=config.cuda_graph_max_bs,
+            cuda_graph_bs=config.cuda_graph_bs if self.model_runner.supports_cuda_graph else [],
+            cuda_graph_max_bs=config.cuda_graph_max_bs
+            if self.model_runner.supports_cuda_graph
+            else 0,
             free_memory=init_free_memory,
             max_seq_len=self.max_seq_len,
             vocab_size=self.model_config.vocab_size,
@@ -138,39 +127,6 @@ class Engine:
             tp_cpu_group = torch.distributed.new_group(backend="gloo")
             assert tp_cpu_group is not None
         return tp_cpu_group
-
-    def _load_weight_state_dict(self, config: EngineConfig) -> Dict[str, torch.Tensor]:
-        if config.use_dummy_weight:
-            return {
-                k: torch.randn_like(v, device=self.device)
-                for k, v in self.model.state_dict().items()
-            }
-        else:
-            return {
-                k: v.to(self.dtype)
-                for k, v in load_hf_weight(config.model_path, self.device).items()
-            }
-
-    def _determine_num_pages(self, old_free_memory: int, config: EngineConfig) -> int:
-        new_free_memory = self._sync_get_memory()[1]
-        cache_per_page = (
-            2  # key + value
-            * self.model_config.head_dim
-            * divide_even(self.model_config.num_kv_heads, config.tp_info.size)
-            * config.page_size
-            * self.dtype.itemsize
-            * self.model_config.num_layers
-        )
-        num_pages = config.num_page_override
-        if num_pages is None:
-            model_memory = old_free_memory - new_free_memory
-            available_memory = int(config.memory_ratio * old_free_memory) - model_memory
-            num_pages = available_memory // cache_per_page
-
-        assert num_pages > 1, "Not enough memory for KV cache, try reducing --num-tokens"
-        real_kv_size = num_pages * cache_per_page
-        logger.info(f"Allocating {num_pages} pages for KV cache, K + V = {mem_GB(real_kv_size)}")
-        return num_pages
 
     def _sync_get_memory(self) -> Tuple[int, int]:
         """Get the min and max free memory across TP ranks."""

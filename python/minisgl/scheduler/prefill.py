@@ -39,6 +39,9 @@ class PrefillAdder:
         if self.table_manager.available_size == 0:
             return None
 
+        if not self.cache_manager.can_admit():
+            return None
+
         handle, match_indices = self.cache_manager.match_req(req)
         cached_len = handle.cached_len
         # TODO: better estimate policy
@@ -51,12 +54,21 @@ class PrefillAdder:
         if estimated_len + self.reserved_size > self.cache_manager.available_size:
             return self.cache_manager.unlock(handle)
 
-        table_idx = self.table_manager.allocate()
-        if cached_len > 0:  # NOTE: set the cached part
-            device_ids = self.table_manager.token_pool[table_idx][:cached_len]
-            page_entry = self.table_manager.page_table[table_idx][:cached_len]
-            device_ids.copy_(req.input_ids[:cached_len].pin_memory(), non_blocking=True)
-            page_entry.copy_(match_indices)
+        table_idx = None
+        try:
+            if not self.cache_manager.can_allocate(req, handle):
+                return self.cache_manager.unlock(handle)
+            table_idx = self.table_manager.allocate()
+            if cached_len > 0:  # NOTE: set the cached part
+                device_ids = self.table_manager.token_pool[table_idx][:cached_len]
+                page_entry = self.table_manager.page_table[table_idx][:cached_len]
+                device_ids.copy_(req.input_ids[:cached_len].pin_memory(), non_blocking=True)
+                page_entry.copy_(match_indices)
+        except Exception:
+            if table_idx is not None:
+                self.table_manager.free(table_idx)
+            self.cache_manager.unlock(handle)
+            raise
 
         return handle, table_idx
 
@@ -66,9 +78,12 @@ class PrefillAdder:
         cache_handle: BaseCacheHandle,
         table_idx: int,
         cached_len: int,
+        kv=None,
     ) -> Req:
         remain_len = pending_req.input_len - cached_len
-        chunk_size = min(self.token_budget, remain_len)
+        chunk_size = self.cache_manager.prefill_chunk_size(
+            cache_handle, cached_len, remain_len, self.token_budget
+        )
         is_chunked = chunk_size < remain_len
         CLS = ChunkedReq if is_chunked else Req
         self.token_budget -= chunk_size
@@ -77,7 +92,7 @@ class PrefillAdder:
         _slice = slice(cached_len, cached_len + chunk_size)
         device_ids = self.table_manager.token_pool[table_idx][_slice]
         device_ids.copy_(pending_req.input_ids[_slice].pin_memory(), non_blocking=True)
-        return CLS(
+        req = CLS(
             input_ids=pending_req.input_ids[: cached_len + chunk_size],
             table_idx=table_idx,
             cached_len=cached_len,
@@ -85,11 +100,18 @@ class PrefillAdder:
             uid=pending_req.uid,
             cache_handle=cache_handle,
             sampling_params=pending_req.sampling_params,
+            kv=kv,
         )
+        self.cache_manager.bind_req(req)
+        return req
 
     def try_add_one(self, pending_req: PendingReq) -> Req | None:
         if self.token_budget <= 0:
             return None
+        if self.token_budget < self.cache_manager.chunk_size:
+            cached = pending_req.chunked_req.cached_len if pending_req.chunked_req else 0
+            if pending_req.input_len - cached > self.token_budget:
+                return None
 
         if chunked_req := pending_req.chunked_req:
             return self._add_one_req(
@@ -97,16 +119,28 @@ class PrefillAdder:
                 cache_handle=chunked_req.cache_handle,
                 table_idx=chunked_req.table_idx,
                 cached_len=chunked_req.cached_len,
+                kv=chunked_req.kv,
             )
 
         if resource := self._try_allocate_one(pending_req):
             cache_handle, table_idx = resource
-            return self._add_one_req(
-                pending_req=pending_req,
-                cache_handle=cache_handle,
-                table_idx=table_idx,
-                cached_len=cache_handle.cached_len,
-            )
+            state = None
+            try:
+                state = self.cache_manager.alloc_req_state(
+                    cache_handle, pending_req.input_len + pending_req.output_len
+                )
+                return self._add_one_req(
+                    pending_req=pending_req,
+                    cache_handle=cache_handle,
+                    table_idx=table_idx,
+                    cached_len=cache_handle.cached_len,
+                    kv=state,
+                )
+            except Exception:
+                self.cache_manager.free_req_state(state)
+                self.table_manager.free(table_idx)
+                self.cache_manager.unlock(cache_handle)
+                raise
 
         return None
 
