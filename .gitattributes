@@ -1,0 +1,4 @@
+# Unified-diff context lines must retain their leading space, including empty lines.
+python/minisgl/kernel/glm/sglang-sm80-reference.patch -whitespace
+# Preserve the extracted upstream source's trailing blank line.
+python/minisgl/kernel/glm/mhc_sglang.py whitespace=-blank-at-eof

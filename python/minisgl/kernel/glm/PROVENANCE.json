@@ -1,0 +1,34 @@
+{
+  "repository": "https://github.com/sgl-project/sglang",
+  "commit": "f93a6ba0047416b08202a3524580842413eb2036",
+  "source": "python/sglang/kernels/ops/attention/dsa/tilelang_kernel.py",
+  "sha256": "ea9afa8b2dfeed08a4840c0d82622909bac15bf8a752f084ba9d260421c573bf",
+  "extracted": [
+    "sparse_attention_fwd_kernel_v1"
+  ],
+  "modifications": "Only standalone imports; no SGLang runtime imports. Source file has no uncommitted changes.",
+  "mhc": {
+    "source": "python/sglang/kernels/ops/layernorm/mhc.py",
+    "sha256": "37c79625167e7e6fdaab562a41e95220b73b2372aeaf5c474699848665b9db8b",
+    "extracted": [
+      "_hc_split_sinkhorn_triton",
+      "_hc_split_sinkhorn_triton_kernel"
+    ],
+    "modifications": "Standalone imports only; source has no uncommitted changes."
+  },
+  "reference_worktree_patch": {
+    "file": "sglang-sm80-reference.patch",
+    "sha256": "15c9be32ed628d543a008d3c1c7dbf3b783763b94c735d7a1d579b6fbbdd0ced",
+    "note": "Read-only snapshot of relevant dirty SGLang files consulted for BF16 and state lifecycle. Not applied to or imported by MiniSGLang."
+  },
+  "model_reference": {
+    "source": "python/sglang/srt/models/glm5_next.py",
+    "sha256": "b1bcdcb72ce0abbeb4378084954544b3fc3006914937ae0fbb4093bb0fccc557"
+  },
+  "dependencies": {
+    "fla-core": "0.5.0",
+    "tilelang": "0.1.12",
+    "torch": "2.14.0",
+    "triton": "3.8.0"
+  }
+}

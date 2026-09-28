@@ -1,0 +1,448 @@
+diff --git a/python/sglang/kernels/ops/attention/flash_attention_v3.py b/python/sglang/kernels/ops/attention/flash_attention_v3.py
+index 898f60088..668e7c38e 100644
+--- a/python/sglang/kernels/ops/attention/flash_attention_v3.py
++++ b/python/sglang/kernels/ops/attention/flash_attention_v3.py
+@@ -16,6 +16,58 @@ SGL_FA3_KERNEL_REVISION = "v1"
+ DEFAULT_FA3_KERNEL_LOCKFILE = "kernels.lock"
+ 
+ 
++@torch.compile(dynamic=True)
++def _compiled_only_qv_attention(
++    qv: torch.Tensor,
++    v_cache: torch.Tensor,
++    page_table: torch.Tensor,
++    cache_seqlens: torch.Tensor,
++    softmax_scale: float,
++) -> torch.Tensor:
++    """PyTorch semantics of FA3's NoPE/only-QV paged attention.
++
++    Expresses the operator rather than the FA3 execution strategy: gather the
++    selected latent-value pages, mask invalid and out-of-range positions, then
++    run softmax(QV @ V^T) @ V. Materializes the full score matrix, so it is a
++    correctness fallback for Ampere, not a performance path.
++    """
++
++    safe_pages = page_table.to(torch.long).clamp_min(0)
++    # [query_tokens, selected_pages, page_size, 1, latent_dim]
++    selected = v_cache[safe_pages]
++    selected = selected.squeeze(-2).flatten(1, 2)
++
++    valid_pages = page_table.ge(0)
++    valid_tokens = valid_pages.unsqueeze(-1).expand(
++        -1, -1, v_cache.shape[1]
++    ).flatten(1, 2)
++    positions = torch.arange(selected.shape[1], device=selected.device)
++    valid_tokens = valid_tokens & positions.unsqueeze(0).lt(
++        cache_seqlens.to(torch.long).unsqueeze(1)
++    )
++
++    scores = torch.matmul(qv.float(), selected.float().transpose(1, 2))
++    scores = scores * softmax_scale
++    scores = scores.masked_fill(~valid_tokens.unsqueeze(1), float("-inf"))
++    probs = torch.nan_to_num(torch.softmax(scores, dim=-1))
++    return torch.matmul(probs, selected.float()).to(qv.dtype)
++
++
++def _cu_seqlens_q_is_per_request(
++    cu_seqlens_q: Optional[torch.Tensor], num_tokens: int
++) -> bool:
++    """Whether cu_seqlens_q maps exactly one query token to each request.
++
++    The reference fallback pairs token i with page-table row i, so it is only
++    valid for the DSA fa3 decode call, which passes arange(batch + 1). That many
++    boundaries spanning that many tokens can only mean one token per request.
++    """
++
++    if cu_seqlens_q is None:
++        return True
++    return cu_seqlens_q.numel() == num_tokens + 1
++
++
+ def _call_fa3_kernel(kernel, *args, out=None, **kwargs):
+     if out is None:
+         return kernel(*args, **kwargs)
+@@ -139,6 +191,61 @@ def flash_attn_with_kvcache(
+             "flash_attn at sgl-kernel is only supported on sm90 and above"
+         )
+ 
++    sm_major, _ = get_device_capability()
++    # The reference below covers only the DSA-style NoPE decode call: one query
++    # token per request, no appended KV, no descales and no attention knobs. It
++    # lines token i up with page-table row i, so every other shape combination
++    # must still reach the real kernel rather than be silently mis-broadcast.
++    optional_extensions = (
++        k,
++        v,
++        q_descale,
++        k_descale,
++        v_descale,
++        cache_batch_idx,
++        cache_leftpad,
++        rotary_cos,
++        rotary_sin,
++        sinks,
++        out,
++    )
++    use_ampere_only_qv_fallback = (
++        sm_major == 8
++        and only_qv
++        and q is None
++        and qv is not None
++        and qv.ndim == 3
++        and v_cache is not None
++        and v_cache.ndim == 4
++        and v_cache.shape[-2] == 1
++        and page_table is not None
++        and page_table.ndim == 2
++        and page_table.shape[0] == qv.shape[0]
++        and cache_seqlens is not None
++        and isinstance(cache_seqlens, torch.Tensor)
++        and cache_seqlens.ndim == 1
++        and cache_seqlens.shape[0] == qv.shape[0]
++        and all(extension is None for extension in optional_extensions)
++        and window_size == (-1, -1)
++        and attention_chunk is None
++        and softcap == 0.0
++        and not return_softmax_lse
++        and _cu_seqlens_q_is_per_request(cu_seqlens_q, qv.shape[0])
++    )
++    if use_ampere_only_qv_fallback:
++        scale = (
++            float(softmax_scale)
++            if softmax_scale is not None
++            else qv.shape[-1] ** -0.5
++        )
++        return _compiled_only_qv_attention(
++            qv=qv,
++            v_cache=v_cache,
++            page_table=page_table,
++            cache_seqlens=cache_seqlens,
++            softmax_scale=scale,
++        )
++
+     # When only_qv=True the caller may pass k_cache=None (synthetic K is
+     # allocated inside the sgl-kernel wrapper). Skip the stride check in that
+     # case so the rope=0 path doesn't trip the assertion.
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+index 073671a3f..544c59a80 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+@@ -402,7 +402,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+         # Torch MQA logits widen BF16 queries directly.  A unit scale keeps the
+         # head-gate formula identical without invoking an FP8 cast on Ampere.
+         return query, torch.ones(
+-            (query.shape[0], 1), dtype=torch.float32, device=query.device
++            (query.shape[0], 1, 1), dtype=torch.float32, device=query.device
+         )
+ 
+     def _fused_k_weights(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer_kpool.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer_kpool.py
+index 861e6fccf..46f3012fb 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_indexer_kpool.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer_kpool.py
+@@ -175,7 +175,7 @@ class IndexerKPool(MultiPlatformOp):
+         if not self.paged_mqa_logits_backend.is_torch():
+             return act_quant(query, self.block_size, self.scale_fmt)
+         return query, torch.ones(
+-            (query.shape[0], 1), dtype=torch.float32, device=query.device
++            (query.shape[0], 1, 1), dtype=torch.float32, device=query.device
+         )
+ 
+     @staticmethod
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 25619df09..9b756e0ac 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -2062,6 +2062,7 @@ class Scheduler(
+             local_reqs = self._poll_timeout_aborts()
+         recv_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
+         if recv_reqs:
++            logger.debug("ingest_requests: num_recv_reqs=%d", len(recv_reqs))
+             self.metrics_reporter.record_scheduler_active()
+         self.process_input_requests(recv_reqs)
+         return recv_reqs
+diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
+index 280162ecf..13cc3275a 100644
+--- a/python/sglang/srt/mem_cache/memory_pool.py
++++ b/python/sglang/srt/mem_cache/memory_pool.py
+@@ -3962,6 +3962,10 @@ class HybridLinearKVPool(KVCache):
+     def index_kpool_compress(self) -> bool:
+         return bool(getattr(self.full_kv_pool, "index_kpool_compress", False))
+ 
++    @property
++    def index_k_cache_is_fp8(self) -> bool:
++        return bool(getattr(self.full_kv_pool, "index_k_cache_is_fp8", False))
++
+     @property
+     def tail_extra_slots(self) -> int:
+         return getattr(self.full_kv_pool, "tail_extra_slots", 0)
+@@ -4199,6 +4203,13 @@ class HybridLinearKVPool(KVCache):
+             layer_id, loc, index_k, index_k_scale
+         )
+ 
++    def set_index_k_buffer(
++        self, layer_id: int, loc: torch.Tensor, index_k: torch.Tensor
++    ) -> None:
++        assert self.use_dsa, "set_index_k_buffer called when use_dsa is False"
++        layer_id = self._transfer_full_attention_id(layer_id)
++        self.full_kv_pool.set_index_k_buffer(layer_id, loc, index_k)
++
+     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
+         assert self.use_dsa, (
+             "get_index_k_with_scale_buffer called when use_dsa is False"
+diff --git a/scripts/tiny_glm5_flash_sglang.py b/scripts/tiny_glm5_flash_sglang.py
+index ca8588002..58b44b17c 100644
+--- a/scripts/tiny_glm5_flash_sglang.py
++++ b/scripts/tiny_glm5_flash_sglang.py
+@@ -32,13 +32,51 @@ from sglang.srt.configs.glm5_flash_tiny import Glm5FlashTinyConfig  # noqa: F401
+ import sglang as sgl
+ 
+ 
++FIXED_CHINESE_PREFIX = "这是一段用于观察前缀缓存的固定中文内容。"
++FIXED_CHINESE_SUFFIXES = (
++    "请给出简短回答。",
++    "请换一种方式回答。",
++    "请总结上面的内容。",
++)
++
++
++def _build_toy_char_vocab() -> dict[str, int]:
++    """Map the demo's fixed Chinese characters into the tiny 4096-token vocab.
++
++    This is deliberately not a real tokenizer.  The checkpoint is dummy-loaded
++    and has no tokenizer files, so the IDs only make the cache key readable and
++    reproducible while debugging prefix reuse.
++    """
++
++    characters = "".join(
++        dict.fromkeys(FIXED_CHINESE_PREFIX + "".join(FIXED_CHINESE_SUFFIXES))
++    )
++    return {character: token_id for token_id, character in enumerate(characters, 1)}
++
++
++def _repeat_text_to_length(text: str, length: int) -> str:
++    repeats = (length + len(text) - 1) // len(text)
++    return (text * repeats)[:length]
++
++
++def _preview_text(text: str, max_chars: int = 44) -> str:
++    if len(text) <= max_chars:
++        return text
++    return f"{text[:max_chars]}..."
++
++
+ def main() -> None:
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--model-dir", default="models/tiny-glm5-flash")
+     parser.add_argument("--batch-size", type=int, default=2)
+-    # Keep the default smoke sequence inside one DSA page.  The runtime DSA
+-    # backend currently requires a 64-token physical page.
+-    parser.add_argument("--seq-len", type=int, default=8)
++    # Prefix matches are rounded down to a physical-page boundary.  Use one
++    # complete DSA page by default so cached_tokens can be nonzero.
++    parser.add_argument(
++        "--seq-len",
++        type=int,
++        default=64,
++        help="shared prefix length used by the prefix-cache demonstration",
++    )
+     parser.add_argument("--dtype", default="bfloat16")
+     parser.add_argument("--mem-fraction-static", type=float, default=0.2)
+     parser.add_argument(
+@@ -54,6 +92,11 @@ def main() -> None:
+         raise ValueError(
+             "The current DSA/FlashMLA backend requires --page-size 64"
+         )
++    if args.seq_len % args.page_size != 0:
++        raise ValueError(
++            "The split demonstration requires --seq-len to be page aligned; "
++            f"got seq_len={args.seq_len}, page_size={args.page_size}"
++        )
+ 
+     if not torch.cuda.is_available():
+         raise RuntimeError("SGLang CUDA smoke requires a CUDA device")
+@@ -61,15 +104,16 @@ def main() -> None:
+     if (sm_major, sm_minor) == (8, 0):
+         # A100/SM80 is kept as an explicit branch: it has no native FP8 path,
+         # no DeepGEMM paged-MQA logits, and no GLM SM120 FlashInfer sparse-MLA
+-        # kernel.  Keep both caches in BF16 and use the A100-compatible FA3
+-        # selected-token attention plus Torch index logits.
++        # kernel.  Keep both caches in BF16 and use the FA3 interface plus
++        # Torch index logits.  The NoPE/only-QV call is dispatched to the
++        # compiled PyTorch fallback on Ampere.
+         dsa_prefill_backend = "fa3"
+         dsa_decode_backend = "fa3"
+         dsa_paged_mqa_logits_backend = "torch"
+         dsa_topk_backend = "torch"
+         kv_cache_dtype = "bfloat16"
+     elif sm_major == 8:
+-        # SM86 follows the same BF16/Torch contract as A100, but remains a
++        # SM86 follows the same BF16/compiled-Torch contract as A100, but remains a
+         # separate branch so future SM86-specific kernels can be added without
+         # changing the A100 path.
+         dsa_prefill_backend = "fa3"
+@@ -88,19 +132,43 @@ def main() -> None:
+             f"The tiny GLM-5.3-Flash smoke requires SM80+; got SM{sm_major}{sm_minor}."
+         )
+ 
+-    input_ids = [
+-        [(batch_index * args.seq_len + token_index) % 4096 for token_index in range(args.seq_len)]
+-        for batch_index in range(args.batch_size)
+-    ]
++    char_to_id = _build_toy_char_vocab()
++    shared_prefix_text = _repeat_text_to_length(FIXED_CHINESE_PREFIX, args.seq_len)
++    shared_prefix_ids = [char_to_id[character] for character in shared_prefix_text]
++
++    # Phase 1 inserts one compressed radix-tree path that is one page longer
++    # than the prefix reused below.  The next request agrees on the first
++    # ``seq_len`` tokens and diverges immediately afterwards, forcing the tree
++    # to split the long node at that page-aligned boundary.
++    long_warmup_len = args.seq_len + args.page_size
++    long_warmup_text = _repeat_text_to_length(
++        FIXED_CHINESE_PREFIX, long_warmup_len
++    )
++    long_warmup_ids = [char_to_id[character] for character in long_warmup_text]
++
++    input_ids = []
++    request_texts = []
++    for batch_index in range(args.batch_size):
++        suffix = FIXED_CHINESE_SUFFIXES[batch_index % len(FIXED_CHINESE_SUFFIXES)]
++        suffix_ids = [char_to_id[character] for character in suffix]
++        request_texts.append(shared_prefix_text + suffix)
++        input_ids.append(shared_prefix_ids + suffix_ids)
++
++    split_trigger_text = request_texts[0]
++    split_trigger_ids = input_ids[0]
++    assert long_warmup_ids[: args.seq_len] == shared_prefix_ids
++    assert long_warmup_ids[args.seq_len] != split_trigger_ids[args.seq_len]
++
+     engine = sgl.Engine(
+         model_path=args.model_dir,
+         load_format="dummy",
+         skip_tokenizer_init=True,
+         dtype=args.dtype,
+         attention_backend="dsa",
++        disable_overlap_schedule=True,
+         # Select a backend family from the active GPU.  Ampere uses BF16 MLA
+-        # and index caches + FA3 attention + Torch logits; SM120 keeps the FP8
+-        # FlashInfer path.  The tiny adapter's reduced pooled top-k shape is
++        # and index caches + FA3 attention + Torch logits; SM120 keeps the
++        # FP8 FlashInfer path.  The tiny adapter's reduced pooled top-k shape is
+         # handled by the PyTorch fallback in either indexer.
+         dsa_prefill_backend=dsa_prefill_backend,
+         dsa_decode_backend=dsa_decode_backend,
+@@ -115,15 +183,111 @@ def main() -> None:
+         cuda_graph_backend_prefill="disabled",
+         mem_fraction_static=args.mem_fraction_static,
+         random_seed=0,
++        log_level="debug",
+     )
+     try:
++        # Phase 1: insert a long, initially unbranched prefix.  With the default
++        # arguments this publishes state@128, but no separate state@64 node.
++        warmup_output = engine.generate(
++            input_ids=long_warmup_ids,
++            sampling_params={"temperature": 0.0, "max_new_tokens": 2},
++        )
++
++        # Phase 2: this request shares exactly ``seq_len`` tokens with the long
++        # prompt and then diverges.  FULL can split the old node immediately;
++        # MAMBA cannot derive state@seq_len from state@long_warmup_len, so this
++        # pass recomputes and publishes the missing checkpoint at the branch.
++        split_trigger_output = engine.generate(
++            input_ids=split_trigger_ids,
++            sampling_params={"temperature": 0.0, "max_new_tokens": 2},
++        )
++
++        # Phase 3: state@seq_len now exists on the split parent, so every probe
++        # request can reuse the shared prefix through both FULL and MAMBA.
+         outputs = engine.generate(
+             input_ids=input_ids,
+             sampling_params={"temperature": 0.0, "max_new_tokens": 2},
+         )
+-        print(f"input_ids shape: [{args.batch_size}, {args.seq_len}]")
+-        print(f"generated batch size: {len(outputs)}")
+-        print("SGLang CUDA forward: ok")
++        if isinstance(outputs, dict):
++            outputs = [outputs]
++        warmup_cached_tokens = warmup_output["meta_info"].get("cached_tokens", 0)
++        split_trigger_cached_tokens = split_trigger_output["meta_info"].get(
++            "cached_tokens", 0
++        )
++        cached_tokens = [
++            output["meta_info"].get("cached_tokens", 0) for output in outputs
++        ]
++
++        print()
++        print("=" * 68)
++        print("SGLang radix split + KDA checkpoint backfill")
++        print("=" * 68)
++        print(
++            f"config      : page_size={args.page_size}, "
++            f"split_boundary={args.seq_len}, long_prefix={long_warmup_len}"
++        )
++        print(
++            f"toy vocab   : {len(char_to_id)} character IDs "
++            "(debug mapping, not a real tokenizer)"
++        )
++        print(f"shared text : {_preview_text(shared_prefix_text)!r}")
++
++        print("\n[1/3] Seed one long, unbranched radix path")
++        print(f"  prompt tokens : {len(long_warmup_ids)}")
++        print(f"  cached tokens : {warmup_cached_tokens}  (expected: 0)")
++        print(f"  prompt preview: {_preview_text(long_warmup_text)!r}")
++        print(f"  effect        : publish state@{long_warmup_len}")
++
++        long_branch_char = long_warmup_text[args.seq_len]
++        split_branch_char = split_trigger_text[args.seq_len]
++        print(f"\n[2/3] Force a split at token {args.seq_len}")
++        print(f"  prompt tokens : {len(split_trigger_ids)}")
++        print(f"  cached tokens : {split_trigger_cached_tokens}  (expected: 0)")
++        print(
++            f"  divergence    : long[{args.seq_len}]={long_branch_char!r}/"
++            f"id={char_to_id[long_branch_char]}, "
++            f"branch[{args.seq_len}]={split_branch_char!r}/"
++            f"id={char_to_id[split_branch_char]}"
++        )
++        print(
++            f"  effect        : split FULL at {args.seq_len}, recompute and "
++            f"publish state@{args.seq_len}"
++        )
++
++        print(f"\n[3/3] Verify state@{args.seq_len} reuse")
++        print("  request  prompt_tokens  cached_tokens  suffix")
++        print("  -------  -------------  -------------  --------------------")
++        for request_index, (request_text, request_ids, hit_tokens) in enumerate(
++            zip(request_texts, input_ids, cached_tokens)
++        ):
++            suffix = request_text[len(shared_prefix_text) :]
++            print(
++                f"  {request_index:<7}  {len(request_ids):>13}  "
++                f"{hit_tokens:>13}  {suffix!r}"
++            )
++        if warmup_cached_tokens != 0:
++            raise RuntimeError(
++                "The long warm-up should start from an empty radix cache, but got "
++                f"cached_tokens={warmup_cached_tokens}."
++            )
++        if split_trigger_cached_tokens != 0:
++            raise RuntimeError(
++                "The first branch request should structurally split the long node "
++                "before a reusable KDA checkpoint exists at the branch, but got "
++                f"cached_tokens={split_trigger_cached_tokens}."
++            )
++        if not all(hit_tokens == args.seq_len for hit_tokens in cached_tokens):
++            raise RuntimeError(
++                "The post-split probes should reuse the backfilled branch "
++                f"checkpoint at {args.seq_len} tokens, but got "
++                f"cached_tokens={cached_tokens}."
++            )
++
++        print("\nresult")
++        print(f"  cache-hit sequence : 0 -> 0 -> {cached_tokens}")
++        print(f"  generated requests : {len(outputs)}")
++        print("  status             : PASS")
++        print("=" * 68)
+     finally:
+         engine.shutdown()
+ 
