@@ -11,6 +11,17 @@ def rms(x, weight, eps):
     return (y * weight.float()).to(x.dtype)
 
 
+def kda_beta(logits, dtype):
+    """Default beta boundary; diagnostics can isolate its BF16 rounding."""
+    return logits.float().sigmoid().to(dtype)
+
+
+def gated_rms(x, weight, gate, eps):
+    """Per-head RMS and sigmoid gate, with a single output-dtype cast."""
+    y = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + eps)
+    return (y * weight.float() * gate.float().sigmoid()).to(x.dtype)
+
+
 def mhc_pre(x, fn, scale, base, config, native=False):
     n = config.hc_mult
     flat = x.flatten(1).float()

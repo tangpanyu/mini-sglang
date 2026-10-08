@@ -96,7 +96,7 @@ class KDA(nn.Module):
             if c.linear_lower_bound is not None
             else -rate * F.softplus(gate)
         )
-        beta = self.b_proj(x).float().sigmoid().to(x.dtype)
+        beta = ops.kda_beta(self.b_proj(x), x.dtype)
         y = ops.kda(
             q.contiguous(),
             k.contiguous(),
@@ -108,9 +108,8 @@ class KDA(nn.Module):
         )
         out_gate = self.g_b_proj(self.g_a_proj(x)).reshape_as(y)
         # Per-head RMS normalization and sigmoid gate accumulate before the BF16 cast.
-        z = y.float() * torch.rsqrt(y.float().square().mean(-1, keepdim=True) + c.rms_norm_eps)
-        z = z * self.o_norm.weight.float() * out_gate.float().sigmoid()
-        return self.o_proj(z.to(x.dtype).flatten(1))
+        z = ops.gated_rms(y, self.o_norm.weight, out_gate, c.rms_norm_eps)
+        return self.o_proj(z.flatten(1))
 
 
 class Indexer(nn.Module):
