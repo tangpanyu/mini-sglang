@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import torch
+from glm_artifact import runtime_identity
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration as OriginalModel
 
 
@@ -25,6 +26,9 @@ class Glm5NextForConditionalGeneration(OriginalModel):
             ):
                 destination = Path(json.loads(control.read_text())["directory"])
                 destination.mkdir(parents=True, exist_ok=True)
+                runtime_path = destination / "runtime.json"
+                if not runtime_path.exists():
+                    runtime_path.write_text(json.dumps(runtime_identity(torch), indent=2) + "\n")
                 # _get_logits has already gathered TP vocab shards and applied
                 # any configured scale/softcap. Copy before buffers are reused.
                 torch.save(

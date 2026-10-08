@@ -1,10 +1,12 @@
 """Compare trained dense-prefix activations by submodule on a local GPU."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
 import torch
+from glm_artifact import checkpoint_identity, runtime_identity
 from glm_diagnose import difference
 from glm_tp_check import evaluate
 from minisgl.models.glm5_flash import Glm5FlashForCausalLM, Linear
@@ -37,6 +39,7 @@ def main():
     config = GlmConfig.from_hf(json.loads((a.model / "config.json").read_text()))
     fixture = json.loads((a.model / "diagnostic.json").read_text())
     ids = torch.tensor(fixture["input_ids"])
+    torch.manual_seed(0)
     torch.set_default_dtype(torch.bfloat16)
     with torch.device("meta"):
         model = Glm5FlashForCausalLM(config, 0, 1)
@@ -64,6 +67,11 @@ def main():
         "allow_bf16_reduced_precision_reduction": torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
         "allow_tf32": torch.backends.cuda.matmul.allow_tf32,
         "fp32_linear_diagnostic": a.fp32_linear,
+        "checkpoint_identity": checkpoint_identity(a.model),
+        "config_sha256": hashlib.sha256((a.model / "config.json").read_bytes()).hexdigest(),
+        "input_ids": ids.tolist(),
+        "random_seed": 0,
+        "runtime": runtime_identity(torch),
         "cases": {},
     }
     for backend in a.backends:
