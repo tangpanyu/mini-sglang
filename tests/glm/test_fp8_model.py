@@ -106,6 +106,25 @@ def test_quantized_model_prefill_decode_and_states(checkpoint):
     assert torch.isfinite(whole).all()
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+    reason="SM90+ FP8 Tensor Cores required",
+)
+@torch.inference_mode()
+def test_gpu_quantized_model_matches_reference(checkpoint):
+    path, config = checkpoint
+    model = load(path, config, device="cuda")
+    ids = torch.arange(9)
+    # Keep attention identical to isolate FP8 projection and expert dispatch.
+    model.set_fp8_backend("reference")
+    expected, before = run_tokens(model, ids, [3, 1, 4, 1])
+    model.set_fp8_backend("native")
+    actual, after = run_tokens(model, ids, [3, 1, 4, 1])
+    torch.testing.assert_close(actual, expected, rtol=0.06, atol=0.03)
+    torch.testing.assert_close(after.recurrent[:, 0], before.recurrent[:, 0], rtol=0.06, atol=0.006)
+    torch.testing.assert_close(after.conv[:, 0], before.conv[:, 0], rtol=0.06, atol=0.03)
+
+
 @pytest.mark.parametrize("damage", ["missing", "shape", "dtype", "weight_dtype"])
 def test_bad_quantized_header_rejected_before_allocation(checkpoint, tmp_path, damage):
     path, config = checkpoint
