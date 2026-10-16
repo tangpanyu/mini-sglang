@@ -59,7 +59,8 @@ def operators():
     gpu="H200:4",
     cpu=(16, 16),
     memory=(65536, 65536),
-    timeout=500,
+    # The measured full checkpoint load alone took about 400 seconds.
+    timeout=900,
     retries=0,
     max_containers=1,
     volumes={"/cache": cache, "/reports": reports, "/models": models},
@@ -97,7 +98,7 @@ def official():
             "--output",
             f"/reports/{directory}/model",
         ],
-        390,
+        780,
         directory,
     )
     result["precheck"] = precheck
@@ -106,7 +107,8 @@ def official():
 
 @app.local_entrypoint()
 def main(stage: str = "operators"):
-    call, reservation = {"operators": (operators.remote, 0.7), "official": (official.remote, 3.5)}[
+    # H200 x4 + resource caps, 900 seconds plus 120 seconds of headroom.
+    call, reservation = {"operators": (operators.remote, 0.7), "official": (official.remote, 5.6)}[
         stage
     ]
     ledger_path = ROOT / "artifacts/glm/modal-budget.json"
