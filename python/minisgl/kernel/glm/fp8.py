@@ -77,9 +77,9 @@ def quantize(x):
     return q, s
 
 
-def linear(x, weight, scale):
+def linear(x, weight, scale, output_dtype=None):
     q, s = quantize(x)
-    out = torch.empty((len(x), len(weight)), device=x.device, dtype=x.dtype)
+    out = torch.empty((len(x), len(weight)), device=x.device, dtype=output_dtype or x.dtype)
     if len(x):
         _mm[(tr.cdiv(len(x), 16), tr.cdiv(len(weight), 64))](
             q,
@@ -98,11 +98,11 @@ def linear(x, weight, scale):
     return out
 
 
-def experts(x, gate_up, down, gate_scale, down_scale, indices, weights, limit):
+def experts(x, gate_up, down, gate_scale, down_scale, indices, weights, limit, output_dtype=None):
     ids = indices.contiguous().flatten()
     pairs, topk, mid = ids.numel(), indices.shape[1], down.shape[-1]
     if pairs == 0:
-        return torch.zeros_like(x)
+        return torch.zeros_like(x, dtype=output_dtype or x.dtype)
     q, s = quantize(x)
     gu = torch.empty((pairs, 2 * mid), device=x.device, dtype=x.dtype)
     _mm[(pairs, tr.cdiv(2 * mid, 64))](
@@ -111,8 +111,30 @@ def experts(x, gate_up, down, gate_scale, down_scale, indices, weights, limit):
     g, u = gu.chunk(2, -1)
     activation = F.silu(g.clamp(max=limit)) * u.clamp(-limit, limit)
     q, s = quantize(activation)
-    y = torch.empty((pairs, x.shape[1]), device=x.device, dtype=x.dtype)
+    y = torch.empty((pairs, x.shape[1]), device=x.device, dtype=output_dtype or x.dtype)
     _mm[(pairs, tr.cdiv(x.shape[1], 64))](
         q, down, s, down_scale, y, ids, pairs, x.shape[1], mid, True, 1, num_warps=4
     )
-    return (y.reshape(len(x), topk, -1).float() * weights[:, :, None]).sum(1).to(x.dtype)
+    return (
+        (y.reshape(len(x), topk, -1).float() * weights[:, :, None])
+        .sum(1)
+        .to(output_dtype or x.dtype)
+    )
+
+
+def unquantized_linear_fp32(x, weight):
+    """BF16 row-parallel partials retained in FP32 before the TP collective.
+
+    In a mixed FP8 model, early BF16 partial rounding can perturb the next
+    dynamic quantization scale. This computes BF16 dots, without FP8 casting.
+    """
+    x, weight = x.contiguous(), weight.contiguous()
+    groups = tr.cdiv(x.shape[1], 128)
+    sa = torch.ones((len(x), groups), device=x.device, dtype=torch.float32)
+    sb = torch.ones((tr.cdiv(len(weight), 128), groups), device=x.device, dtype=torch.float32)
+    out = torch.empty((len(x), len(weight)), device=x.device, dtype=torch.float32)
+    if len(x):
+        _mm[(tr.cdiv(len(x), 16), tr.cdiv(len(weight), 64))](
+            x, weight, sa, sb, out, x, len(x), len(weight), x.shape[1], False, 1, num_warps=4
+        )
+    return out

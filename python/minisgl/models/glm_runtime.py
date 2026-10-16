@@ -14,7 +14,9 @@ class GlmModelRunner(ModelRunner):
     def __init__(self, config, device):
         super().__init__(config, device)
         if config.dtype != torch.bfloat16:
-            raise ValueError("GLM serving currently uses BF16 weights and activations")
+            raise ValueError(
+                "GLM serving requires BF16 activations; FP8 weight dtype comes from quantization_config"
+            )
         if config.attention_backend not in ("auto", "reference", "native"):
             raise ValueError("GLM attention_backend must be auto, reference or native")
         if config.mamba_track_interval <= 0 or config.mamba_track_interval % 64:

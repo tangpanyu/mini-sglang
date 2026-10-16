@@ -45,8 +45,8 @@ def test_fixture_strict_loader(model, tmp_path):
         load_glm_weights(loaded, tmp_path, "cpu")
 
 
-def test_reject_fp8():
-    with pytest.raises(ValueError, match="BF16"):
+def test_reject_incomplete_fp8_config():
+    with pytest.raises(ValueError, match="Unsupported FP8"):
         GlmConfig.from_hf({"quantization_config": {"quant_method": "fp8"}})
 
 

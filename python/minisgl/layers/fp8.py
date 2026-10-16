@@ -98,7 +98,7 @@ def _validate(x, weight, scale):
         raise ValueError("FP8 tensors must be on the same device")
 
 
-def linear(x, weight, scale, backend="auto"):
+def linear(x, weight, scale, backend="auto", output_dtype=None):
     _validate(x, weight, scale)
     if backend not in ("auto", "reference", "native"):
         raise ValueError(f"Unknown FP8 backend {backend}")
@@ -108,13 +108,31 @@ def linear(x, weight, scale, backend="auto"):
             raise ValueError("Native FP8 requires an NVIDIA SM90+ GPU")
         from minisgl.kernel.glm.fp8 import linear as kernel
 
-        return kernel(x, weight, scale)
+        return kernel(x, weight, scale, output_dtype)
     q, s = quantize_activation(x)
-    a = q.float() * s.repeat_interleave(BLOCK, 1)[:, : x.shape[1]]
-    return F.linear(a, dequantize_weight(weight, scale)).to(x.dtype)
+    # Scale after each 128-wide dot, just like the native block-scaled GEMM.
+    # Reconstructing two FP32 matrices first adds different rounding points.
+    result = torch.zeros((len(x), len(weight)), device=x.device, dtype=torch.float32)
+    row_scales = scale.repeat_interleave(BLOCK, 0)[: len(weight)]
+    for group in range(s.shape[1]):
+        span = slice(group * BLOCK, (group + 1) * BLOCK)
+        dot = F.linear(q[:, span].float(), weight[:, span].float())
+        result += dot * s[:, group, None] * row_scales[None, :, group]
+    return result.to(output_dtype or x.dtype)
 
 
-def experts(x, gate_up, down, gate_scale, down_scale, indices, weights, limit, backend="auto"):
+def experts(
+    x,
+    gate_up,
+    down,
+    gate_scale,
+    down_scale,
+    indices,
+    weights,
+    limit,
+    backend="auto",
+    output_dtype=None,
+):
     if backend not in ("auto", "reference", "native"):
         raise ValueError(f"Unknown FP8 backend {backend}")
     if backend == "native" or (backend == "auto" and native_available(x)):
@@ -122,7 +140,9 @@ def experts(x, gate_up, down, gate_scale, down_scale, indices, weights, limit, b
             raise ValueError("Native FP8 requires an NVIDIA SM90+ GPU")
         from minisgl.kernel.glm.fp8 import experts as kernel
 
-        return kernel(x, gate_up, down, gate_scale, down_scale, indices, weights, limit)
+        return kernel(
+            x, gate_up, down, gate_scale, down_scale, indices, weights, limit, output_dtype
+        )
     result = torch.zeros_like(x, dtype=torch.float32)
     for expert in range(len(gate_up)):
         tokens, choice = torch.where(indices == expert)
@@ -130,6 +150,6 @@ def experts(x, gate_up, down, gate_scale, down_scale, indices, weights, limit, b
             continue
         g, u = linear(x[tokens], gate_up[expert], gate_scale[expert], "reference").chunk(2, -1)
         y = F.silu(g.clamp(max=limit)) * u.clamp(-limit, limit)
-        y = linear(y, down[expert], down_scale[expert], "reference").float()
+        y = linear(y, down[expert], down_scale[expert], "reference", output_dtype).float()
         result.index_add_(0, tokens, y * weights[tokens, choice, None])
-    return result.to(x.dtype)
+    return result.to(output_dtype or x.dtype)

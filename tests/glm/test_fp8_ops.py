@@ -105,3 +105,25 @@ def test_native_moe():
     actual = fp8.experts(*args, 1.0, "native")
     ref = fp8.experts(*args, 1.0, "reference")
     torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.008)
+
+
+@pytest.mark.skipif(not HOPPER, reason="SM90+ Tensor Cores required")
+def test_fp32_partials_for_tp():
+    from minisgl.kernel.glm.fp8 import unquantized_linear_fp32
+
+    torch.manual_seed(112)
+    x = torch.randn(7, 384, device="cuda").bfloat16() * 0.1
+    w = torch.randn(256, 384, device="cuda").bfloat16() * 0.1
+    out = unquantized_linear_fp32(x, w)
+    assert out.dtype == torch.float32
+    torch.testing.assert_close(out, F.linear(x.float(), w.float()), rtol=1e-4, atol=1e-5)
+    q, s = fp8.quantize_weight(w)
+    out = fp8.linear(x, q, s, "native", output_dtype=torch.float32)
+    ref = fp8.linear(x, q, s, "reference", output_dtype=torch.float32)
+    assert out.dtype == torch.float32
+    torch.testing.assert_close(out, ref, rtol=0.016, atol=0.008)
+    args = example_moe("cuda")
+    out = fp8.experts(*args, 1.0, "native", output_dtype=torch.float32)
+    ref = fp8.experts(*args, 1.0, "reference", output_dtype=torch.float32)
+    assert out.dtype == torch.float32
+    torch.testing.assert_close(out, ref, rtol=0.016, atol=0.008)

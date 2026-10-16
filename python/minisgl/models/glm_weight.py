@@ -1,4 +1,4 @@
-"""Strict, rank-local streaming loader for official GLM BF16 safetensors."""
+"""Strict, rank-local streaming loader for official GLM BF16/FP8 safetensors."""
 
 from __future__ import annotations
 
@@ -35,16 +35,23 @@ def weight_plan(model):
         module = modules[parent]
         if isinstance(module, Experts):
             for expert in range(len(module.gate_up_proj)):
-                if leaf == "gate_up_proj":
+                is_scale = leaf.endswith("_scale_inv")
+                suffix = "weight_scale_inv" if is_scale else "weight"
+                if leaf.startswith("gate_up_proj"):
+                    width = module.mid // 128 if is_scale else module.mid
                     for i, projection in enumerate(("gate_proj", "up_proj")):
-                        result[f"{parent}.{expert}.{projection}.weight"] = (
-                            param[expert, i * module.mid : (i + 1) * module.mid],
+                        result[f"{parent}.{expert}.{projection}.{suffix}"] = (
+                            param[expert, i * width : (i + 1) * width],
                             0,
                         )
                 else:
-                    result[f"{parent}.{expert}.down_proj.weight"] = (param[expert], 1)
+                    result[f"{parent}.{expert}.down_proj.{suffix}"] = (param[expert], 1)
         else:
-            axis = module.shard if isinstance(module, Linear) and leaf == "weight" else None
+            axis = (
+                module.shard
+                if isinstance(module, Linear) and leaf in ("weight", "weight_scale_inv")
+                else None
+            )
             if name == "model.embed_tokens.weight" or name.endswith(
                 ("q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight", ".A_log", ".dt_bias")
             ):
@@ -96,7 +103,13 @@ def validate_glm_metadata(model, entries, declared=None):
             matches = list(shape) == full_shape
         if not matches:
             raise ValueError(f"{name}: checkpoint shape {shape} != expected {tuple(full_shape)}")
-        if dtype not in ("BF16", "F32"):
+        if destination.dtype == torch.float8_e4m3fn:
+            if dtype != "F8_E4M3":
+                raise ValueError(f"{name}: expected FP8 E4M3 checkpoint, got {dtype}")
+        elif name.endswith("weight_scale_inv"):
+            if dtype != "F32":
+                raise ValueError(f"{name}: FP8 block scales must be F32")
+        elif dtype not in ("BF16", "F32"):
             raise ValueError(f"{name}: unsupported checkpoint dtype {dtype}")
         if dtype == "F32" and destination.dtype != torch.float32:
             raise ValueError(f"{name}: refusing FP32 checkpoint downcast to {destination.dtype}")
@@ -166,8 +179,10 @@ def load_glm_weights(model, path, device):
                     raise ValueError(
                         f"{name}: checkpoint {tuple(tensor.shape)} != model {tuple(destination.shape)}"
                     )
-                if tensor.dtype not in (torch.bfloat16, torch.float32):
-                    raise ValueError(f"{name}: unsupported checkpoint dtype {tensor.dtype}")
+                if name.endswith("weight_scale_inv") and not (
+                    torch.isfinite(tensor).all() and (tensor > 0).all()
+                ):
+                    raise ValueError(f"{name}: FP8 block scales must be finite and positive")
                 destination.copy_(tensor.to(device=device, dtype=destination.dtype))
                 del tensor
         if model.rank == 0 and (shard_index % 10 == 0 or shard_index == len(files)):
@@ -226,3 +241,41 @@ def create_glm_fixture(directory, seed=0):
         return model
     finally:
         torch.set_default_dtype(previous)
+
+
+def quantize_glm_fixture(model, directory, quantization):
+    """Export a small BF16 fixture in the official mixed FP8/scale naming scheme.
+
+    This is test tooling, not a production checkpoint conversion/loading path.
+    Each expert gate/up matrix is quantized separately before packing on load.
+    """
+    from dataclasses import replace
+
+    from minisgl.layers.fp8 import DTYPE, quantize_weight
+    from safetensors.torch import save_file
+
+    from .glm5_flash import Glm5FlashForCausalLM
+
+    if model.tp_size != 1 or model.config.quantization is not None:
+        raise ValueError("Quantize an unquantized TP1 fixture")
+    if sum(p.numel() * p.element_size() for p in model.parameters()) > 512 * 1024**2:
+        raise ValueError("FP8 fixture export is limited to 512 MiB source parameters")
+    config = replace(model.config, quantization=quantization)
+    with torch.device("meta"):
+        target = Glm5FlashForCausalLM(config, 0, 1)
+    plan = weight_plan(target)
+    weights = {}
+    for name, (view, _) in weight_plan(model).items():
+        value = view.detach().cpu().contiguous()
+        if plan[name][0].dtype == DTYPE:
+            weights[name], weights[name.removesuffix("weight") + "weight_scale_inv"] = (
+                quantize_weight(value)
+            )
+        else:
+            weights[name] = value.clone()
+    # Reuse tokenizer export; then replace only the fixture weights/config.
+    save_glm_fixture(model, directory)
+    directory = Path(directory)
+    save_file(weights, str(directory / "model.safetensors"))
+    (directory / "config.json").write_text(json.dumps(config.to_hf_dict(), indent=2) + "\n")
+    return config

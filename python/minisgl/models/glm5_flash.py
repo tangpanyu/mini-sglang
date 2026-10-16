@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
+from minisgl.layers import fp8
 from minisgl.layers import glm_ops as ops
 from torch import nn
 
@@ -29,6 +30,9 @@ class Linear(nn.Module):
     def __init__(self, inputs, outputs, rank=0, size=1, shard=None, fp32=False):
         super().__init__()
         self.shard, self.rank, self.size = shard, rank, size
+        self.fp32, self.is_fp8, self.reduce_fp32 = fp32, False, False
+        self.linear_method = self._unquantized
+        self.fp8_backend = "auto"
         if shard == 0:
             if outputs % size:
                 raise ValueError("Column projection must divide TP size")
@@ -41,9 +45,43 @@ class Linear(nn.Module):
             torch.empty(outputs, inputs, dtype=torch.float32 if fp32 else None)
         )
 
+    def _unquantized(self, x):
+        if self.reduce_fp32:
+            if fp8.native_available(x) and self.fp8_backend != "reference":
+                from minisgl.kernel.glm.fp8 import unquantized_linear_fp32
+
+                return unquantized_linear_fp32(x, self.weight)
+            return F.linear(x.float(), self.weight.float())
+        return F.linear(x.to(self.weight.dtype), self.weight)
+
+    def _quantized(self, x):
+        return fp8.linear(
+            x,
+            self.weight,
+            self.weight_scale_inv,
+            self.fp8_backend,
+            torch.float32 if self.shard == 1 else None,
+        )
+
+    def enable_fp8(self):
+        n, k = self.weight.shape
+        axis_width = n if self.shard == 0 else k
+        if self.shard is not None and self.size > 1 and axis_width % 128:
+            raise ValueError("FP8 TP partitions must align to 128-element blocks")
+        self.weight = nn.Parameter(
+            torch.empty_like(self.weight, dtype=fp8.DTYPE), requires_grad=False
+        )
+        self.weight_scale_inv = nn.Parameter(
+            self.weight.new_empty(((n + 127) // 128, (k + 127) // 128), dtype=torch.float32),
+            requires_grad=False,
+        )
+        self.is_fp8 = True
+        self.linear_method = self._quantized
+
     def forward(self, x):
-        y = F.linear(x.to(self.weight.dtype), self.weight)
-        return reduce(y, self.size) if self.shard == 1 else y
+        y = self.linear_method(x)
+        y = reduce(y, self.size) if self.shard == 1 else y
+        return y.to(x.dtype) if self.is_fp8 or self.reduce_fp32 else y
 
 
 class Norm(nn.Module):
@@ -247,8 +285,43 @@ class Experts(nn.Module):
             torch.empty(c.n_routed_experts, 2 * self.mid, c.hidden_size)
         )
         self.down_proj = nn.Parameter(torch.empty(c.n_routed_experts, c.hidden_size, self.mid))
+        self.fp8_backend = "auto"
+
+    def enable_fp8(self):
+        if self.mid % 128:
+            raise ValueError("FP8 packed expert intermediate partitions must align to 128")
+        for name in ("gate_up_proj", "down_proj"):
+            p = getattr(self, name)
+            e, n, k = p.shape
+            setattr(
+                self, name, nn.Parameter(torch.empty_like(p, dtype=fp8.DTYPE), requires_grad=False)
+            )
+            setattr(
+                self,
+                name + "_scale_inv",
+                nn.Parameter(
+                    p.new_empty((e, (n + 127) // 128, (k + 127) // 128), dtype=torch.float32),
+                    requires_grad=False,
+                ),
+            )
 
     def forward(self, x, indices, weights, native):
+        if hasattr(self, "gate_up_proj_scale_inv"):
+            return reduce(
+                fp8.experts(
+                    x,
+                    self.gate_up_proj,
+                    self.down_proj,
+                    self.gate_up_proj_scale_inv,
+                    self.down_proj_scale_inv,
+                    indices,
+                    weights,
+                    self.limit,
+                    self.fp8_backend,
+                    output_dtype=torch.float32,
+                ),
+                self.size,
+            ).to(x.dtype)
         if native:
             from minisgl.kernel.glm.moe import experts
 
@@ -354,8 +427,42 @@ class Glm5FlashForCausalLM(nn.Module):
         self.model.norm = Norm(c.hidden_size, c.rms_norm_eps)
         self.lm_head = Linear(c.hidden_size, c.vocab_size, rank, size, 0)
         self.backend = "reference"
+        if c.quantization is not None:
+            self._configure_fp8()
+
+    def _configure_fp8(self):
+        q = self.config.quantization
+        for name, module in self.named_modules():
+            if isinstance(module, Linear):
+                module.reduce_fp32 = module.shard == 1
+            if isinstance(module, Linear) and not q.excludes(name):
+                # These weights are consumed directly or require FP32 accumulation.
+                if module.fp32 or name.endswith("self_attn.kv_b_proj"):
+                    raise ValueError(f"FP8 config must exclude {name}")
+                module.enable_fp8()
+            elif isinstance(module, Experts):
+                choices = [
+                    not q.excludes(f"{name}.{e}.{p}")
+                    for e in range(len(module.gate_up_proj))
+                    for p in ("gate_proj", "up_proj", "down_proj")
+                ]
+                if any(choices) and not all(choices):
+                    raise ValueError("Mixed quantization within packed experts is unsupported")
+                if all(choices):
+                    module.enable_fp8()
+
+    def set_fp8_backend(self, backend):
+        if backend not in ("auto", "reference", "native"):
+            raise ValueError(f"Unknown FP8 backend {backend}")
+        for module in self.modules():
+            if isinstance(module, (Linear, Experts)):
+                module.fp8_backend = backend
 
     def initialize_dummy(self, device, seed=0):
+        if self.config.quantization is not None:
+            raise ValueError(
+                "Create an FP8 fixture from BF16 weights instead of random FP8 parameters"
+            )
         self.to_empty(device=device)
         # Generate one parameter at a time; deterministic by parameter name.
         # TP-equivalent fixtures are produced from the saved TP1 checkpoint.

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields
 
+from minisgl.layers.fp8 import Fp8Config
+
 
 @dataclass(frozen=True)
 class GlmConfig:
@@ -41,6 +43,7 @@ class GlmConfig:
     layer_types: tuple[str, ...] = ()
     mlp_layer_types: tuple[str, ...] = ()
     tie_word_embeddings: bool = False
+    quantization: Fp8Config | None = None
 
     def __post_init__(self):
         if not self.layer_types:
@@ -92,8 +95,8 @@ class GlmConfig:
     def from_hf(cls, config):
         raw = config.to_dict() if hasattr(config, "to_dict") else dict(config)
         text = raw.get("text_config", raw)
-        if raw.get("quantization_config") or text.get("quantization_config"):
-            raise ValueError("Use GLM-5.3-Flash-BF16; quantized checkpoints are not supported")
+        raw_quant = raw.get("quantization_config") or text.get("quantization_config")
+        quantization = Fp8Config.from_hf(raw_quant) if raw_quant else None
         for key, expected in (
             ("scoring_func", "sigmoid"),
             ("n_group", 1),
@@ -126,12 +129,12 @@ class GlmConfig:
         if missing:
             raise ValueError(f"Missing GLM configuration fields: {missing}")
         linear = text["linear_attn_config"]
-        if (
-            {"num_heads", "head_dim", "short_conv_kernel_size", "gate_lower_bound"}
-            - linear.keys()
-        ):
+        if {"num_heads", "head_dim", "short_conv_kernel_size", "gate_lower_bound"} - linear.keys():
             raise ValueError("Incomplete linear_attn_config")
-        args = {k: v for k, v in text.items() if k in names and k != "model_type"}
+        args = {
+            k: v for k, v in text.items() if k in names and k not in ("model_type", "quantization")
+        }
+        args["quantization"] = quantization
         args["num_layers"] = text.get("num_hidden_layers", text.get("num_layers", 4))
         args["num_qo_heads"] = text.get("num_attention_heads", text.get("num_qo_heads", 8))
         for source, target in (
@@ -149,6 +152,7 @@ class GlmConfig:
 
     def to_hf_dict(self):
         text = asdict(self)
+        text.pop("quantization")
         text["model_type"] = "glm5_next_text"
         text["num_hidden_layers"] = text.pop("num_layers")
         text["num_attention_heads"] = text.pop("num_qo_heads")
@@ -174,9 +178,12 @@ class GlmConfig:
             index_kpool_compress=True,
             index_kpool_always_select_tail=True,
         )
-        return {
+        result = {
             "model_type": "glm5_next",
             "architectures": ["Glm5NextForConditionalGeneration"],
             "text_config": text,
             "torch_dtype": "bfloat16",
         }
+        if self.quantization is not None:
+            result["quantization_config"] = self.quantization.to_hf_dict()
+        return result
