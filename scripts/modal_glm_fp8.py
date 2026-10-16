@@ -24,7 +24,7 @@ def _run(command, seconds, directory):
     path.mkdir(exist_ok=False)
     # The shared runner streams logs, records the source hash and kills the
     # entire process group on timeout, including torchrun workers.
-    summary = _test(command, timeout=seconds)
+    summary = _test(command, timeout=seconds, log_path=path / "run.log")
     summary["report_directory"] = str(path)
     (path / "run.log").write_text(summary["output"])
     model_report = path / "model" / "report.json"

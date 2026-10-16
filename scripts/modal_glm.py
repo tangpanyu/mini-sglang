@@ -98,45 +98,17 @@ def download_checkpoint():
         models.commit()
 
 
-def _test(command, timeout=540):
-    import os
-    import signal
-    import subprocess
-    import threading
+def _test(command, timeout=540, log_path=None):
+    import sys
 
     import torch
 
+    sys.path.insert(0, "/workspace/scripts")
+    from glm_subprocess import run_bounded
+
     started = time.time()
-    lines = []
-    with subprocess.Popen(
-        command,
-        cwd="/workspace",
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    ) as process:
-
-        def expire():
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGKILL)
-
-        timer = threading.Timer(timeout, expire)
-        timer.start()
-        try:
-            for line in process.stdout:
-                lines.append(line)
-                print(line, end="", flush=True)
-            returncode = process.wait()
-        finally:
-            timer.cancel()
-    report = {
-        "command": command,
-        "returncode": returncode,
-        "seconds": time.time() - started,
-        "gpu": torch.cuda.get_device_name(),
-        "output": "".join(lines),
-    }
+    report = run_bounded(command, timeout, "/workspace", log_path)
+    report["gpu"] = torch.cuda.get_device_name()
     import hashlib
 
     digest = hashlib.sha256()
