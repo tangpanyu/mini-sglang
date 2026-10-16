@@ -109,7 +109,7 @@ def test_native_moe():
 
 @pytest.mark.skipif(not HOPPER, reason="SM90+ Tensor Cores required")
 def test_fp32_partials_for_tp():
-    from minisgl.kernel.glm.fp8 import unquantized_linear_fp32
+    from minisgl.kernel.fp8 import unquantized_linear_fp32
 
     torch.manual_seed(112)
     x = torch.randn(7, 384, device="cuda").bfloat16() * 0.1

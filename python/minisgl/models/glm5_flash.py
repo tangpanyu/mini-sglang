@@ -48,7 +48,7 @@ class Linear(nn.Module):
     def _unquantized(self, x):
         if self.reduce_fp32:
             if fp8.native_available(x) and self.fp8_backend != "reference":
-                from minisgl.kernel.glm.fp8 import unquantized_linear_fp32
+                from minisgl.kernel.fp8 import unquantized_linear_fp32
 
                 return unquantized_linear_fp32(x, self.weight)
             return F.linear(x.float(), self.weight.float())

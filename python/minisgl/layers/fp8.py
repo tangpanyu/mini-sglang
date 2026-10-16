@@ -106,7 +106,7 @@ def linear(x, weight, scale, backend="auto", output_dtype=None):
     if use_native:
         if not native_available(x):
             raise ValueError("Native FP8 requires an NVIDIA SM90+ GPU")
-        from minisgl.kernel.glm.fp8 import linear as kernel
+        from minisgl.kernel.fp8 import linear as kernel
 
         return kernel(x, weight, scale, output_dtype)
     q, s = quantize_activation(x)
@@ -138,7 +138,7 @@ def experts(
     if backend == "native" or (backend == "auto" and native_available(x)):
         if not native_available(x):
             raise ValueError("Native FP8 requires an NVIDIA SM90+ GPU")
-        from minisgl.kernel.glm.fp8 import experts as kernel
+        from minisgl.kernel.fp8 import experts as kernel
 
         return kernel(
             x, gate_up, down, gate_scale, down_scale, indices, weights, limit, output_dtype
