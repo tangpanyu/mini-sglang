@@ -6,6 +6,7 @@ Run with torchrun for TP. This does not claim independent SGLang parity.
 import argparse
 import json
 import os
+import time
 from pathlib import Path
 
 import torch
@@ -25,6 +26,7 @@ def main():
     if not 65 <= args.tokens <= 128:
         raise ValueError("Use 65..128 prompt tokens to exercise a prefix checkpoint")
     rank, size = int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
+    started = time.monotonic()
     if rank == 0:
         args.output.mkdir(parents=True, exist_ok=True)
         if any(args.output.iterdir()):
@@ -64,6 +66,7 @@ def main():
 
         def save():
             if rank == 0:
+                report["elapsed_seconds"] = time.monotonic() - started
                 (args.output / "report.json").write_text(
                     json.dumps(report, indent=2, ensure_ascii=False) + "\n"
                 )
@@ -75,6 +78,8 @@ def main():
         assert len(ids) == args.tokens
         tensor_ids = torch.tensor(ids)
         whole = evaluate(model, tensor_ids, [len(ids)], "native")
+        report["status"] = "WHOLE_PREFILL_COMPLETED"
+        save()
         chunks = [64] * (len(ids) // 64) + ([len(ids) % 64] if len(ids) % 64 else [])
         partial = evaluate(model, tensor_ids, chunks, "native")
         metrics = {}

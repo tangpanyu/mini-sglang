@@ -1,6 +1,7 @@
 """Bounded, serial FP8 validation; reuse prepared dependencies and model volume.
 
 Run: python -m modal run scripts/modal_glm_fp8.py --stage official
+Use --skip-precheck for one official run after the same operators were validated.
 Stages: operators (H100), official (H200 x4). Does not download weights.
 """
 
@@ -65,27 +66,29 @@ def operators():
     max_containers=1,
     volumes={"/cache": cache, "/reports": reports, "/models": models},
 )
-def official():
+def official(skip_precheck: bool = False):
     ready = json.loads(Path("/models/glm53-fp8/DOWNLOAD_READY.json").read_text())
     if ready["status"] != "DOWNLOAD_VERIFIED":
         raise RuntimeError("Download and verify the FP8 checkpoint first")
     # Recheck operator output types before the expensive full-model load.
-    precheck = _run(
-        [
-            "python",
-            "-m",
-            "pytest",
-            "tests/glm/test_fp8_ops.py",
-            "tests/glm/test_fp8_model.py::test_gpu_quantized_model_matches_reference",
-            "-q",
-            "-o",
-            "addopts=",
-        ],
-        75,
-        f"fp8-precheck-{int(time.time())}",
-    )
-    if precheck["returncode"]:
-        return precheck
+    precheck = None
+    if not skip_precheck:
+        precheck = _run(
+            [
+                "python",
+                "-m",
+                "pytest",
+                "tests/glm/test_fp8_ops.py",
+                "tests/glm/test_fp8_model.py::test_gpu_quantized_model_matches_reference",
+                "-q",
+                "-o",
+                "addopts=",
+            ],
+            75,
+            f"fp8-precheck-{int(time.time())}",
+        )
+        if precheck["returncode"]:
+            return precheck
     directory = f"fp8-official-{int(time.time())}"
     result = _run(
         [
@@ -102,11 +105,14 @@ def official():
         directory,
     )
     result["precheck"] = precheck
+    result["precheck_skipped"] = skip_precheck
     return result
 
 
 @app.local_entrypoint()
-def main(stage: str = "operators"):
+def main(stage: str = "operators", skip_precheck: bool = False):
+    if skip_precheck and stage != "official":
+        raise ValueError("--skip-precheck applies only to the official stage")
     # H200 x4 + resource caps, 900 seconds plus 120 seconds of headroom.
     call, reservation = {"operators": (operators.remote, 0.7), "official": (official.remote, 5.6)}[
         stage
@@ -122,7 +128,7 @@ def main(stage: str = "operators"):
     ledger["reserved_usd"] += reservation
     ledger_path.write_text(json.dumps(ledger, indent=2))
     try:
-        result = call()
+        result = call(skip_precheck=skip_precheck) if stage == "official" else call()
         target = ROOT / "artifacts/glm" / f"fp8-{stage}-{int(entry['started'])}.json"
         target.write_text(json.dumps(result, indent=2))
         entry["result_file"] = str(target)
