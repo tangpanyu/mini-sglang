@@ -1,7 +1,8 @@
-"""Single capped H200x4 synthetic-layer diagnosis; never mount model weights.
+"""Capped Hopper x4 synthetic-layer diagnosis; never mount model weights.
 
 modal run scripts/modal_glm_layer_check.py --execute
-Default is plan-only. One invocation, no retries; preserve the failed evidence.
+Default is plan-only. User-requested continuation after the unallocated H200
+attempt; one invocation with H200/H100 scheduling alternatives, no input retries.
 Prices checked at https://modal.com/pricing on 2026-10-18.
 """
 
@@ -17,7 +18,8 @@ if not modal.is_local():
 from modal_glm import ROOT, cache, image, reports  # noqa: E402
 
 app = modal.App("minisgl-glm53-one-layer-diagnostic")
-STAGE = "hopper-synthetic-layer-20261018"
+STAGE = "hopper-synthetic-layer-20261018-resume"
+GPU_OPTIONS = ["H200:4", "H100:4"]
 CAP_USD = 2.0
 RESERVE_USD = 1.8
 # WorkspaceBillingRates gives exact hourly values; the public per-second
@@ -26,7 +28,7 @@ RATE_PER_SECOND = (4 * 4.54 + 8 * 0.0473 + 32 * 0.008) / 3600
 WORK_SECONDS = 150
 FUNCTION_SECONDS = 205
 STARTUP_SECONDS = 45
-CLIENT_SECONDS = 270
+CLIENT_SECONDS = 600
 CLEANUP_SECONDS = 45
 
 
@@ -37,7 +39,7 @@ def plan():
     return {
         "status": "PLAN_ONLY",
         "scope": "one synthetic MoE, native FP8 and NCCL; no model or throughput",
-        "gpu": "H200:4",
+        "gpu": GPU_OPTIONS,
         "cpu_limit": 8,
         "memory_limit_mib": 32768,
         "user_cap_usd": CAP_USD,
@@ -57,7 +59,7 @@ def plan():
 
 @app.function(
     image=image,
-    gpu="H200:4",
+    gpu=GPU_OPTIONS,
     cpu=(8, 8),
     memory=(32768, 32768),
     timeout=FUNCTION_SECONDS,
@@ -120,22 +122,33 @@ def diagnose(run_name: str):
         cache.commit()
 
 
-@app.local_entrypoint()
-def main(execute: bool = False):
-    proposed = plan()
-    if not execute:
-        print(json.dumps(proposed, indent=2))
-        return
-    output = ROOT / "artifacts/glm/hopper-layer-20261018/cloud"
-    output.mkdir(parents=True, exist_ok=False)
-    ledger_path = ROOT / "artifacts/glm/modal-budget.json"
-    ledger = json.loads(ledger_path.read_text())
+def validate_ledger(ledger):
     if any("finished" not in r for r in ledger["runs"]):
         raise RuntimeError("An earlier run needs reconciliation")
     if any(r["stage"] == STAGE for r in ledger["runs"]):
-        raise RuntimeError("This diagnostic authorization permits no automatic retry")
+        raise RuntimeError("This continuation permits no automatic retry")
+    previous = sum(
+        r.get("settled_upper_usd", r.get("budget_charge_upper_usd", r["reservation_usd"]))
+        for r in ledger["runs"]
+        if r["stage"].startswith("hopper-synthetic-layer-20261018")
+    )
+    if previous + RESERVE_USD > CAP_USD:
+        raise RuntimeError("The combined diagnostic attempts would exceed $2")
     if ledger["reserved_usd"] + RESERVE_USD > ledger["limit_usd"]:
         raise RuntimeError("Project ledger cap would be exceeded")
+
+
+@app.local_entrypoint()
+def main(execute: bool = False):
+    proposed = plan()
+    ledger_path = ROOT / "artifacts/glm/modal-budget.json"
+    ledger = json.loads(ledger_path.read_text())
+    validate_ledger(ledger)
+    if not execute:
+        print(json.dumps(proposed, indent=2))
+        return
+    output = ROOT / "artifacts/glm/hopper-layer-20261018/resume/cloud"
+    output.mkdir(parents=True, exist_ok=False)
     run_name = f"one-layer-{int(time.time())}"
     entry = {
         "stage": STAGE,
@@ -144,7 +157,7 @@ def main(execute: bool = False):
         "hourly_cost_usd": RATE_PER_SECOND * 3600,
         "app_id": app.app_id,
         "report_directory": "/reports/" + run_name,
-        "authorization": "User reopened at most $2 for framework-only diagnosis; no full model",
+        "authorization": "User explicitly requested continuation; combined cap $2, no full model",
     }
     ledger["runs"].append(entry)
     ledger["reserved_usd"] = round(ledger["reserved_usd"] + RESERVE_USD, 4)

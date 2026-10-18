@@ -14,6 +14,59 @@ from glm_layer_parallel_debug import compute_backend, load_layer, make_weights  
 from minisgl.models.glm_config import GlmConfig  # noqa: E402
 
 
+def budget_module():
+    pytest.importorskip("modal", reason="Optional cloud launcher dependency")
+    import modal_glm_layer_check
+
+    return modal_glm_layer_check
+
+
+def test_zero_cost_unallocated_attempt_allows_requested_continuation():
+    budget_module().validate_ledger(
+        {
+            "reserved_usd": 39.84,
+            "limit_usd": 44.4,
+            "runs": [
+                {
+                    "stage": "hopper-synthetic-layer-20261018",
+                    "finished": 1,
+                    "reservation_usd": 1.8,
+                    "settled_upper_usd": 0,
+                }
+            ],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "entry,message",
+    [
+        (
+            {
+                "stage": "hopper-synthetic-layer-20261018",
+                "finished": 1,
+                "reservation_usd": 1.8,
+                "settled_upper_usd": 0.25,
+            },
+            "combined",
+        ),
+        ({"stage": "hopper-synthetic-layer-20261018", "reservation_usd": 1.8}, "reconciliation"),
+        (
+            {
+                "stage": "hopper-synthetic-layer-20261018-resume",
+                "finished": 1,
+                "reservation_usd": 1.8,
+                "settled_upper_usd": 0,
+            },
+            "retry",
+        ),
+    ],
+)
+def test_continuation_preserves_total_budget_and_does_not_repeat(entry, message):
+    with pytest.raises(RuntimeError, match=message):
+        budget_module().validate_ledger({"reserved_usd": 39.84, "limit_usd": 44.4, "runs": [entry]})
+
+
 def test_route_oracle_detects_wrong_rows_with_valid_shapes():
     ids = torch.tensor([[3, 0], [1, 2], [0, 3], [2, 1], [3, 2], [1, 0], [2, 3]])
     down = torch.arange(7 * 2 * 5).reshape(7, 2, 5).float()
