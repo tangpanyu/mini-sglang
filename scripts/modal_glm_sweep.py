@@ -48,7 +48,19 @@ def sweep():
         result["dependencies"] = subprocess.check_output(
             [sys.executable, "-m", "pip", "freeze"], text=True
         )
-        result["gpu_topology"] = subprocess.check_output(["nvidia-smi", "topo", "-m"], text=True)
+        # Some Modal containers expose CUDA without supporting this optional
+        # NVML topology query. Retain the error without blocking inference.
+        try:
+            topology = subprocess.run(
+                ["nvidia-smi", "topo", "-m"], capture_output=True, text=True, timeout=5
+            )
+            result["gpu_topology"] = {
+                "returncode": topology.returncode,
+                "stdout": topology.stdout,
+                "stderr": topology.stderr,
+            }
+        except (OSError, subprocess.SubprocessError) as error:
+            result["gpu_topology"] = {"error": repr(error)}
         (directory / "environment.json").write_text(json.dumps(result, indent=2) + "\n")
         measured = run_bounded(
             [
@@ -73,6 +85,9 @@ def sweep():
             result["comparison"] = json.loads(path.read_text())
         result["status"] = result.get("comparison", {}).get("status", "STOPPED_NO_RETRY")
         return result
+    except Exception as error:
+        result.update(status="ERROR", error=repr(error))
+        raise
     finally:
         result["elapsed_seconds"] = time.monotonic() - started
         (directory / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -81,7 +96,11 @@ def sweep():
 
 
 @app.local_entrypoint()
-def main(execute: bool = False, hourly_cost_usd: float = 19.4288):
+def main(
+    execute: bool = False,
+    hourly_cost_usd: float = 19.4288,
+    restart_after_metadata_fix: bool = False,
+):
     if hourly_cost_usd < 19.4288 or hourly_cost_usd * (TIMEOUT_SECONDS + 120) / 3600 > RESERVE_USD:
         raise ValueError("Reservation does not cover capped resources and cleanup")
     if not execute:
@@ -106,8 +125,14 @@ def main(execute: bool = False, hourly_cost_usd: float = 19.4288):
         raise RuntimeError("Insufficient budget with the retained $2 margin")
     if any("finished" not in run for run in ledger["runs"]):
         raise RuntimeError("An earlier task needs reconciliation")
-    if any(run["stage"] == "short-sweep" for run in ledger["runs"]):
-        raise RuntimeError("This single-run launcher does not retry a previous sweep")
+    previous = [run for run in ledger["runs"] if run["stage"] == "short-sweep"]
+    if previous and not (
+        restart_after_metadata_fix
+        and len(previous) == 1
+        and previous[0].get("result_status") == "METADATA_FAILED_NO_MODEL_LOAD"
+        and "budget_charge_upper_usd" in previous[0]
+    ):
+        raise RuntimeError("No automatic retry; only one reconciled metadata repair is allowed")
     entry = {
         "stage": "short-sweep",
         "started": time.time(),
