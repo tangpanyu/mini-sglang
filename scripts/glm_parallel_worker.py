@@ -15,6 +15,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
+from glm_latency import TokenTrace, latency_summary
 from glm_tp_check import evaluate
 from minisgl.core import SamplingParams
 from minisgl.distributed import DistributedInfo
@@ -75,6 +76,16 @@ def main():
             "cache": "naive",
         },
         "measurement": "offline generate wall time including prefill, decode and detokenization",
+        "latency_scope": {
+            "start": "all requests submitted together immediately before LLM.generate",
+            "end": "rank0 scheduler token delivery after required device-to-host copy",
+            "ttft": "first token delivery minus submission, includes scheduler waiting",
+            "e2e": "last token delivery minus submission; excludes final text decoding",
+            "tpot": "(last-first)/(output_tokens-1); undefined for one output token",
+            "itl": "adjacent token deliveries; includes scheduling stalls",
+            "quantiles": "linear interpolation at (n-1)*q; small diagnostic sample",
+            "excluded": "HTTP, network, client queue, input text tokenization",
+        },
         "independent_sglang_parity": "NOT_RUN",
         "diagnostic_throughput": args.diagnostic_throughput,
         "cases": [],
@@ -202,13 +213,24 @@ def main():
             llm.generate(prompts, params)
             torch.cuda.synchronize()
             warm_seconds = time.monotonic() - warm_started
-            durations, generated = [], []
+            durations, generated, traces = [], [], []
             torch.cuda.reset_peak_memory_stats()
             for _ in range(args.repeats):
                 dist.barrier()
                 torch.cuda.synchronize()
+                trace = TokenTrace(concurrency)
+                original_send = llm.send_result
+
+                def timed_send(reply):
+                    trace.receive(reply)
+                    original_send(reply)
+
+                llm.send_result = timed_send
                 tick = time.monotonic()
-                outputs = llm.generate(prompts, params)
+                try:
+                    outputs = llm.generate(prompts, params)
+                finally:
+                    llm.send_result = original_send
                 torch.cuda.synchronize()
                 elapsed = torch.tensor(time.monotonic() - tick, device="cuda", dtype=torch.float64)
                 dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
@@ -217,16 +239,34 @@ def main():
                 if len(tokens) != concurrency or any(len(t) != args.output_tokens for t in tokens):
                     raise RuntimeError("Incomplete generation; refuse to report throughput")
                 generated.append(tokens)
+                traces.append(trace.requests(args.output_tokens))
                 llm.cache_manager.check_integrity()
                 if llm.cache_manager.active:
                     raise RuntimeError("Leaked active requests after measurement")
             median = statistics.median(durations)
+            memory = {
+                "rank": rank,
+                "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
+                "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
+            }
+            memory_per_rank = [None] * size
+            dist.all_gather_object(memory_per_rank, memory)
             case = {
                 "concurrency": concurrency,
                 "seconds": durations,
                 "median_seconds": median,
                 "output_tokens_per_second": concurrency * args.output_tokens / median,
                 "requests_per_second": concurrency / median,
+                "input_tokens_per_second": concurrency * args.input_tokens / median,
+                "total_tokens_per_second": concurrency
+                * (args.input_tokens + args.output_tokens)
+                / median,
+                "aggregate_output_tokens_per_second": (
+                    concurrency * args.output_tokens * args.repeats / sum(durations)
+                ),
+                "latency": latency_summary(traces),
+                "request_trials": traces,
+                "memory_per_rank": memory_per_rank,
                 "warmup_seconds": warm_seconds,
                 "generated_ids": generated,
                 "peak_allocated_bytes": torch.cuda.max_memory_allocated(),

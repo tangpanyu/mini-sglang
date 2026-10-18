@@ -58,6 +58,10 @@ def summarize(tp, ep):
                 "concurrency": a["concurrency"],
                 "tp_output_tokens_per_second": a["output_tokens_per_second"],
                 "ep_output_tokens_per_second": b["output_tokens_per_second"],
+                "tp_latency": a.get("latency"),
+                "ep_latency": b.get("latency"),
+                "tp_memory_per_rank": a.get("memory_per_rank"),
+                "ep_memory_per_rank": b.get("memory_per_rank"),
                 "ep_over_tp": b["output_tokens_per_second"] / a["output_tokens_per_second"]
                 if accepted
                 else None,

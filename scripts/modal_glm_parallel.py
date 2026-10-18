@@ -1,7 +1,7 @@
 """One capped H200x4 TP/EP diagnostic comparison; never retries failed jobs.
 
 Requires a locally reconciled project ledger. The downloaded checkpoint is
-reused. GPU precheck, TP4 and EP4 all share one 1500-second work deadline.
+reused. GPU precheck, TP4 and EP4 all share one 1200-second work deadline.
 """
 
 import json
@@ -16,8 +16,8 @@ if not modal.is_local():
 from modal_glm import ROOT, cache, image, models, reports  # noqa: E402
 
 app = modal.App("minisgl-glm53-ep-comparison")
-RESERVE_USD = 9.0
-WORK_SECONDS = 1500
+RESERVE_USD = 7.3
+WORK_SECONDS = 1200
 
 
 @app.function(
@@ -25,7 +25,7 @@ WORK_SECONDS = 1500
     gpu="H200:4",
     cpu=(16, 16),
     memory=(65536, 65536),
-    timeout=1620,
+    timeout=1320,
     retries=0,
     max_containers=1,
     scaledown_window=2,
@@ -119,8 +119,8 @@ def compare(hourly_cost_usd: float):
 def main(execute: bool = False, hourly_cost_usd: float = 19.4288):
     # Require an explicit rate covering our resource caps and a reserve that
     # covers the function timeout plus 30s startup/shutdown margin.
-    if hourly_cost_usd < 19.4288 or hourly_cost_usd * 1650 / 3600 > RESERVE_USD:
-        raise ValueError("Refresh rates/resource caps: $9 reserve does not cover this rate")
+    if hourly_cost_usd < 19.4288 or hourly_cost_usd * 1350 / 3600 > RESERVE_USD:
+        raise ValueError("Refresh rates/resource caps: $7.3 reserve does not cover this rate")
     if not execute:
         print(
             json.dumps(
@@ -150,7 +150,7 @@ def main(execute: bool = False, hourly_cost_usd: float = 19.4288):
     ledger_path.write_text(json.dumps(ledger, indent=2) + "\n")
     try:
         result = compare.remote(hourly_cost_usd)
-        target = ROOT / "artifacts/glm/ep-20261018-cloud/result.json"
+        target = ROOT / "artifacts/glm/ep-20261018-metrics/result.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(result, indent=2) + "\n")
         entry["result_file"] = str(target)
