@@ -36,7 +36,11 @@ class GlmModelRunner(ModelRunner):
         from .glm_weight import load_glm_weights
 
         with torch.device("meta"), torch_dtype(self.dtype):
-            model = Glm5FlashForCausalLM(self.model_config)
+            model = Glm5FlashForCausalLM(
+                self.model_config,
+                ep_size=self.config.ep_size,
+                ep_timeout=self.config.distributed_timeout,
+            )
         backend = self.config.attention_backend
         model.backend = (
             ("native" if torch.cuda.get_device_capability(self.device)[0] >= 9 else "reference")
@@ -59,8 +63,13 @@ class GlmModelRunner(ModelRunner):
             * (c.kv_lora_rank + c.index_head_dim / c.index_kpool)
             * self.dtype.itemsize
         )
+        # EP may receive all routes on one rank. Account for expanded inputs,
+        # FP32 return buffers and replicated output, not just balanced traffic.
+        factor = (
+            max(32, 8 * c.num_experts_per_tok + 4 * config.ep_size) if config.ep_size > 1 else 32
+        )
         workspace = max(
-            256 * 1024**2, config.max_forward_len * c.hidden_size * self.dtype.itemsize * 32
+            256 * 1024**2, config.max_forward_len * c.hidden_size * self.dtype.itemsize * factor
         )
         available = (
             new_free_memory - (1 - config.memory_ratio) * old_free_memory - fixed - workspace

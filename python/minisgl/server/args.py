@@ -95,6 +95,15 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
 
     parser.add_argument(
+        "--expert-parallel-size",
+        "--ep-size",
+        type=int,
+        default=1,
+        dest="ep_size",
+        help="GLM routed experts: 1 (TP) or the full TP world size (EP).",
+    )
+
+    parser.add_argument(
         "--max-seq-len-override",
         type=int,
         default=ServerArgs.max_seq_len_override,

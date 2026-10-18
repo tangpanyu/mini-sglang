@@ -26,7 +26,7 @@ def _ignored(name, layers):
     return bool(match and int(match[1]) == layers)
 
 
-def weight_plan(model):
+def weight_plan(model, *, all_experts=False):
     """canonical source -> (destination view, full-source shard axis)."""
     result = {}
     modules = dict(model.named_modules())
@@ -34,18 +34,26 @@ def weight_plan(model):
         parent, leaf = name.rsplit(".", 1)
         module = modules[parent]
         if isinstance(module, Experts):
-            for expert in range(len(module.gate_up_proj)):
+            count = module.total_experts if all_experts else len(module.gate_up_proj)
+            for index in range(count):
+                # Header validation still covers remote experts. Their local
+                # representative supplies only expected shape/dtype, never data.
+                expert = index % len(module.gate_up_proj)
+                source_expert = index if all_experts else module.expert_start + index
                 is_scale = leaf.endswith("_scale_inv")
                 suffix = "weight_scale_inv" if is_scale else "weight"
                 if leaf.startswith("gate_up_proj"):
                     width = module.mid // 128 if is_scale else module.mid
                     for i, projection in enumerate(("gate_proj", "up_proj")):
-                        result[f"{parent}.{expert}.{projection}.{suffix}"] = (
+                        result[f"{parent}.{source_expert}.{projection}.{suffix}"] = (
                             param[expert, i * width : (i + 1) * width],
-                            0,
+                            None if module.ep else 0,
                         )
                 else:
-                    result[f"{parent}.{expert}.down_proj.{suffix}"] = (param[expert], 1)
+                    result[f"{parent}.{source_expert}.down_proj.{suffix}"] = (
+                        param[expert],
+                        None if module.ep else 1,
+                    )
         else:
             axis = (
                 module.shard
@@ -66,7 +74,7 @@ def validate_glm_metadata(model, entries, declared=None):
     entries is an iterable of (raw name, shard filename, shape, safetensors dtype).
     Both local loading and the remote header-only audit use this same contract.
     """
-    plan = weight_plan(model)
+    plan = weight_plan(model, all_experts=True)
     source, ignored, conversions = {}, Counter(), Counter()
     for raw, filename, shape, dtype in entries:
         name = _canonical(raw)
@@ -119,6 +127,7 @@ def validate_glm_metadata(model, entries, declared=None):
         "ignored": dict(ignored),
         "dtype_conversions": dict(conversions),
         "tp_size": model.tp_size,
+        "ep_size": model.ep_size,
         "rank_parameter_bytes": sum(p.numel() * p.element_size() for p in model.parameters()),
     }
 

@@ -271,8 +271,14 @@ class MLP(nn.Module):
 
 
 class Experts(nn.Module):
-    def __init__(self, c, rank, size):
+    def __init__(self, c, rank, size, ep=None):
         super().__init__()
+        self.ep = ep
+        self.expert_start = rank * (c.n_routed_experts // size) if ep else 0
+        self.total_experts = c.n_routed_experts
+        count = c.n_routed_experts // size if ep else c.n_routed_experts
+        if ep:
+            size = 1  # local experts are complete, not tensor-parallel shards
         if c.moe_intermediate_size % size:
             raise ValueError("Expert intermediate width must divide TP")
         self.rank, self.size, self.mid, self.limit = (
@@ -281,10 +287,8 @@ class Experts(nn.Module):
             c.moe_intermediate_size // size,
             c.swiglu_limit,
         )
-        self.gate_up_proj = nn.Parameter(
-            torch.empty(c.n_routed_experts, 2 * self.mid, c.hidden_size)
-        )
-        self.down_proj = nn.Parameter(torch.empty(c.n_routed_experts, c.hidden_size, self.mid))
+        self.gate_up_proj = nn.Parameter(torch.empty(count, 2 * self.mid, c.hidden_size))
+        self.down_proj = nn.Parameter(torch.empty(count, c.hidden_size, self.mid))
         self.fp8_backend = "auto"
 
     def enable_fp8(self):
@@ -306,8 +310,18 @@ class Experts(nn.Module):
             )
 
     def forward(self, x, indices, weights, native):
+        if self.ep is not None:
+
+            def compute(tokens, local_ids):
+                ones = torch.ones_like(local_ids, dtype=torch.float32)
+                return self._local_forward(tokens, local_ids, ones, native, ep_output=True)
+
+            return self.ep.forward(x, indices, weights, len(self.gate_up_proj), compute)
+        return self._local_forward(x, indices, weights, native)
+
+    def _local_forward(self, x, indices, weights, native, ep_output=False):
         if hasattr(self, "gate_up_proj_scale_inv"):
-            return reduce(
+            result = reduce(
                 fp8.experts(
                     x,
                     self.gate_up_proj,
@@ -321,7 +335,8 @@ class Experts(nn.Module):
                     output_dtype=torch.float32,
                 ),
                 self.size,
-            ).to(x.dtype)
+            )
+            return result if ep_output else result.to(x.dtype)
         if native:
             from minisgl.kernel.glm.moe import experts
 
@@ -342,14 +357,14 @@ class Experts(nn.Module):
 
 
 class MoE(nn.Module):
-    def __init__(self, c, rank, size):
+    def __init__(self, c, rank, size, ep=None):
         super().__init__()
         self.c = c
         self.gate = Linear(c.hidden_size, c.n_routed_experts, fp32=True)
         self.gate.e_score_correction_bias = nn.Parameter(
             torch.zeros(c.n_routed_experts, dtype=torch.float32)
         )
-        self.experts = Experts(c, rank, size)
+        self.experts = Experts(c, rank, size, ep)
         self.shared_experts = MLP(c, c.moe_intermediate_size * c.n_shared_experts, rank, size)
 
     def forward(self, x, native=False):
@@ -365,7 +380,7 @@ class MoE(nn.Module):
 
 
 class Decoder(nn.Module):
-    def __init__(self, c, layer_id, rank, size):
+    def __init__(self, c, layer_id, rank, size, ep=None):
         super().__init__()
         self.c, self.layer_id = c, layer_id
         self.linear = c.layer_types[layer_id] == "linear_attention"
@@ -373,7 +388,7 @@ class Decoder(nn.Module):
         self.mlp = (
             MLP(c, c.intermediate_size, rank, size)
             if c.mlp_layer_types[layer_id] == "dense"
-            else MoE(c, rank, size)
+            else MoE(c, rank, size, ep)
         )
         self.input_layernorm = Norm(c.hidden_size, c.rms_norm_eps)
         self.post_attention_layernorm = Norm(c.hidden_size, c.rms_norm_eps)
@@ -410,7 +425,7 @@ class Decoder(nn.Module):
 
 
 class Glm5FlashForCausalLM(nn.Module):
-    def __init__(self, config: GlmConfig, rank=None, size=None):
+    def __init__(self, config: GlmConfig, rank=None, size=None, ep_size=1, ep_timeout=60.0):
         super().__init__()
         if rank is None:
             from minisgl.distributed.info import try_get_tp_info
@@ -418,12 +433,22 @@ class Glm5FlashForCausalLM(nn.Module):
             info = try_get_tp_info()
             rank, size = (info.rank, info.size) if info else (0, 1)
         self.config, self.rank, self.tp_size = config, rank, size
+        if ep_size not in (1, size):
+            raise ValueError("Mini supports only EP=1 or EP=TP world size")
+        if config.n_routed_experts % ep_size:
+            raise ValueError("Routed expert count must divide EP size")
+        self.ep_size = ep_size
+        from minisgl.distributed.ep import ExpertParallel
+
+        self.expert_parallel = ExpertParallel(rank, size, ep_timeout) if ep_size > 1 else None
         c = config
         if c.num_qo_heads % size or c.linear_num_heads % size or c.vocab_size % size:
             raise ValueError("GLM heads and vocabulary must divide TP size")
         self.model = nn.Module()
         self.model.embed_tokens = nn.Embedding(c.vocab_size // size, c.hidden_size)
-        self.model.layers = nn.ModuleList([Decoder(c, i, rank, size) for i in range(c.num_layers)])
+        self.model.layers = nn.ModuleList(
+            [Decoder(c, i, rank, size, self.expert_parallel) for i in range(c.num_layers)]
+        )
         self.model.norm = Norm(c.hidden_size, c.rms_norm_eps)
         self.lm_head = Linear(c.hidden_size, c.vocab_size, rank, size, 0)
         self.backend = "reference"
@@ -443,7 +468,7 @@ class Glm5FlashForCausalLM(nn.Module):
             elif isinstance(module, Experts):
                 choices = [
                     not q.excludes(f"{name}.{e}.{p}")
-                    for e in range(len(module.gate_up_proj))
+                    for e in range(module.total_experts)
                     for p in ("gate_proj", "up_proj", "down_proj")
                 ]
                 if any(choices) and not all(choices):
