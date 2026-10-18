@@ -115,6 +115,9 @@ def sparse_attention(q, latent_cache, locations, scale, native=False):
     result = []
     for query, loc in zip(q, locations):
         values = latent_cache[loc.clamp_min(0).long()].float()
+        # The sentinel may address an unwritten/NaN slot. Zero probability
+        # alone does not suppress 0 * NaN in the subsequent value reduction.
+        values.masked_fill_(loc[:, None] < 0, 0)
         scores = query.float() @ values.T * scale
         scores.masked_fill_(loc[None] < 0, -torch.inf)
         probs = scores.softmax(-1).nan_to_num()
