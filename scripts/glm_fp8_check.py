@@ -22,6 +22,7 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--tokens", type=int, default=65)
+    parser.add_argument("--ep-size", type=int, default=1)
     args = parser.parse_args()
     if not 65 <= args.tokens <= 128:
         raise ValueError("Use 65..128 prompt tokens to exercise a prefix checkpoint")
@@ -34,6 +35,7 @@ def main():
     llm = LLM(
         args.model,
         tp_info=DistributedInfo(rank, size),
+        ep_size=args.ep_size,
         attention_backend="native",
         max_running_req=2,
         num_page_override=256,
@@ -53,6 +55,7 @@ def main():
             "status": "LOADED",
             "model": args.model,
             "tp": size,
+            "ep": args.ep_size,
             "gpu": torch.cuda.get_device_name(),
             "fp8_backend": "native",
             "attention_backend": "native",
