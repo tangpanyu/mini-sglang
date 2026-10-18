@@ -105,15 +105,18 @@ def experts(x, gate_up, down, gate_scale, down_scale, indices, weights, limit, o
         return torch.zeros_like(x, dtype=output_dtype or x.dtype)
     q, s = quantize(x)
     gu = torch.empty((pairs, 2 * mid), device=x.device, dtype=x.dtype)
+    # Routed bounds come from the pair grid and mi == 0; M is unused in that
+    # branch. A fixed value avoids recompiling identical code for every EP
+    # receive count. Dense linear calls still need their actual M tail bound.
     _mm[(pairs, tr.cdiv(2 * mid, 64))](
-        q, gate_up, s, gate_scale, gu, ids, len(x), 2 * mid, x.shape[1], True, topk, num_warps=4
+        q, gate_up, s, gate_scale, gu, ids, 0, 2 * mid, x.shape[1], True, topk, num_warps=4
     )
     g, u = gu.chunk(2, -1)
     activation = F.silu(g.clamp(max=limit)) * u.clamp(-limit, limit)
     q, s = quantize(activation)
     y = torch.empty((pairs, x.shape[1]), device=x.device, dtype=output_dtype or x.dtype)
     _mm[(pairs, tr.cdiv(x.shape[1], 64))](
-        q, down, s, down_scale, y, ids, pairs, x.shape[1], mid, True, 1, num_warps=4
+        q, down, s, down_scale, y, ids, 0, x.shape[1], mid, True, 1, num_warps=4
     )
     return (
         (y.reshape(len(x), topk, -1).float() * weights[:, :, None])
