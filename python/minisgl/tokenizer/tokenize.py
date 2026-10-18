@@ -17,6 +17,9 @@ class TokenizeManager:
         results: List[torch.Tensor] = []
         # TODO: batch tokenization
         for msg in msgs:
+            if msg.input_ids is not None:
+                results.append(torch.tensor(msg.input_ids, dtype=torch.int32))
+                continue
             if isinstance(msg.text, list):
                 prompt = self.tokenizer.apply_chat_template(
                     msg.text,

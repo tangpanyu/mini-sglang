@@ -6,10 +6,10 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Literal, Tuple
+from typing import Annotated, Callable, Dict, List, Literal, Tuple
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from minisgl.core import SamplingParams
 from minisgl.env import ENV
@@ -54,6 +54,20 @@ class GenerateRequest(BaseModel):
     prompt: str
     max_tokens: int
     ignore_eos: bool = False
+
+
+class TokenSamplingParams(BaseModel):
+    max_new_tokens: int = Field(ge=1)
+    ignore_eos: bool = False
+    temperature: Literal[0.0] = 0.0
+
+
+class TokenGenerateRequest(BaseModel):
+    """Pretokenized greedy streaming subset of the SGLang native protocol."""
+
+    input_ids: List[Annotated[int, Field(strict=True, ge=0)]] = Field(min_length=1)
+    sampling_params: TokenSamplingParams
+    stream: Literal[True] = True
 
 
 class Message(BaseModel):
@@ -155,6 +169,22 @@ class FrontendManager:
         yield "data: [DONE]\n".encode()
         logger.debug("Finished streaming response for user %s", uid)
 
+    async def stream_token_generate(self, uid: int):
+        text, count = "", 0
+        # Consume the final iteration too: wait_for_ack owns frontend cleanup.
+        async for ack in self.wait_for_ack(uid):
+            if ack.token_id is None:
+                raise RuntimeError("Tokenizer did not supply an output token ID")
+            text += ack.incremental_output
+            count += 1
+            chunk = {
+                "text": text,
+                "token_id": ack.token_id,
+                "meta_info": {"completion_tokens": count, "finished": ack.finished},
+            }
+            yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode()
+        yield b"data: [DONE]\n\n"
+
     async def stream_chat_completions(self, uid: int):
         first_chunk = True
         async for ack in self.wait_for_ack(uid):
@@ -211,9 +241,27 @@ app = FastAPI(title="MiniSGL API Server", version="0.0.1", lifespan=lifespan)
 
 
 @app.post("/generate")
-async def generate(req: GenerateRequest):
+async def generate(req: GenerateRequest | TokenGenerateRequest):
     logger.debug("Received generate request %s", req)
     state = get_global_state()
+    if isinstance(req, TokenGenerateRequest):
+        params = req.sampling_params
+        if max(req.input_ids) >= state.config.model_config.vocab_size:
+            raise HTTPException(422, "Input token ID exceeds the model vocabulary")
+        if len(req.input_ids) + params.max_new_tokens > state.config.max_seq_len:
+            raise HTTPException(422, "Input and requested output exceed max_seq_len")
+        uid = state.new_user()
+        await state.send_one(
+            TokenizeMsg(
+                uid=uid,
+                text="",
+                input_ids=req.input_ids,
+                sampling_params=SamplingParams(
+                    ignore_eos=params.ignore_eos, max_tokens=params.max_new_tokens
+                ),
+            )
+        )
+        return StreamingResponse(state.stream_token_generate(uid), media_type="text/event-stream")
     uid = state.new_user()
     await state.send_one(
         TokenizeMsg(

@@ -36,6 +36,7 @@ class TokenizeMsg(BaseTokenizerMsg):
     uid: int
     text: str | List[Dict[str, str]]
     sampling_params: SamplingParams
+    input_ids: List[int] | None = None
 
 
 @dataclass
