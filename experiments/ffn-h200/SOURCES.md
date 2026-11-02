@@ -1,0 +1,18 @@
+# 来源与对照口径
+
+本目录的融合主循环以本地 `docs/ffn.md` 为设计依据，使用 CuTe C++；原来 `/home/tpy/reps/cutlass/ffn.cu` 的学习草稿未修改。最终确认的执行顺序是 gate → up。消费者 WG0/1 沿 token 行分工，WG2 只负责输入 TMA。
+
+- CUTLASS 头文件和 baseline 配置来自本地 commit `91843b71d90737e0a9b86f7d9df213cff5a3526f`。`cutlass_baseline.cu` 改编 example 67 的 Hopper groupwise 配置，scale 粒度为 `(1,128,128)`；保留 BSD-3-Clause 许可证于 `licenses/CUTLASS.txt`。分别编译 M tile=128 和 256、N tile=128、cluster=1×2 的 cooperative 路径。
+- DeepGEMM 对照固定官方 commit `5081f8513af57e61696de4f4f04b0e707ffb503e`，版本 2.8.2。仅在远端 CPU 下载、编译 host extension；Hopper kernel 的首次 JIT 在基准 warmup 中进行，计入租用成本，不计入稳态 CUDA Event 延迟。第三方 checkout 未放到本地工作树。
+- 第一次尝试使用 `sgl-kernel 0.3.21` 携带的 DeepGEMM 动态库，遇到缺少 CUDA 12 runtime 和 PyTorch ABI 不匹配。该路径没有得到有效性能结果，已换为上述源码构建。失败日志保留。
+- Mini 的数值参考来自 `python/minisgl/models/glm5_flash.py` 的 `MLP.forward`：BF16 gate/up，clamp，BF16 SiLU 输出，再做 BF16 乘积。独立公共 epilogue 和融合版都保留这些边界。
+- 本地 SGLang commit `f93a6ba0047416b08202a3524580842413eb2036` 的 `silu_and_mul_contig_post_quant` 默认把 SiLU 和乘积留在 FP32 再量化，与上述 Mini 数值路径不同。因此本次使用相同语义的公共 epilogue，比的是主流 GEMM 后端组成的完整前半段，不声称测了完整 SGLang 原生 MLP 或服务吞吐。
+
+参考链接：
+
+- [DeepGEMM 固定版本](https://github.com/deepseek-ai/DeepGEMM/tree/5081f8513af57e61696de4f4f04b0e707ffb503e)
+- [CUTLASS example 67](https://github.com/NVIDIA/cutlass/tree/91843b71d90737e0a9b86f7d9df213cff5a3526f/examples/67_hopper_fp8_warp_specialized_gemm_with_blockwise_scaling)
+- [FlashInfer 的 Hopper blockscale 接口](https://docs.flashinfer.ai/generated/flashinfer.gemm.fp8_blockscale_gemm_sm90.html)：有 SM90 路径，不能把仅支持其他架构的通用 blockscale 接口直接当成 Hopper 对照。
+- [Modal 价格](https://modal.com/pricing)：2026-10-29 核对 H200 $0.001261/s、CPU $0.0000131/core/s、内存 $0.00000222/GiB/s。实际费用以按 app 汇总的账单为准。
+
+初始工作树和未采用的打包 DeepGEMM 记录见 `../../artifacts/ffn-h200/evidence/source-provenance.json`；最终采用的二进制、远端上游 DeepGEMM 动态库、harness 和账单快照见 `source-provenance-final.json`，各构建细节见对应 `build.json`。初始记录中的 bundled DeepGEMM 不是最终被测版本。主流库的作者性能数字没有混入本机测量。

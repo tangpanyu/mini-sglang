@@ -1,0 +1,84 @@
+"""Compile on CPU; preserve each build, source snapshot and resource report."""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--name", required=True)
+    p.add_argument("--cutlass", type=Path, default=Path("/home/tpy/reps/cutlass"))
+    p.add_argument("--target", choices=["ffn", "cutlass_baseline"], default="ffn")
+    args = p.parse_args()
+    build = ROOT / "artifacts/ffn-h200/builds" / args.name
+    build.mkdir(parents=True, exist_ok=False)
+    for src in (HERE / (args.target + ".cu"), *HERE.glob("*.h")):
+        shutil.copy2(src, build)
+    command = [
+        "/usr/local/cuda/bin/nvcc",
+        "-std=c++17",
+        "-O3",
+        "-DNDEBUG",
+        "-arch=sm_90a",
+        "--expt-relaxed-constexpr",
+        "--expt-extended-lambda",
+        "-lineinfo",
+        "--ptxas-options=-v,--warn-on-spills",
+        "-Xcompiler=-fPIC",
+        "-shared",
+        "-I" + str(args.cutlass / "include"),
+        "-I" + str(args.cutlass / "tools/util/include"),
+        str(build / (args.target + ".cu")),
+        "-o",
+        str(build / ("lib" + args.target + ".so")),
+        "-lcuda",
+    ]
+    start = time.monotonic()
+    result = subprocess.run(
+        command,
+        env=dict(os.environ, CUDA_VISIBLE_DEVICES=""),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    (build / "compile.log").write_text(result.stdout)
+    meta = {
+        "command": command,
+        "returncode": result.returncode,
+        "seconds": time.monotonic() - start,
+        "cutlass_commit": subprocess.check_output(
+            ["git", "-C", str(args.cutlass), "rev-parse", "HEAD"], text=True
+        ).strip(),
+        "nvcc": subprocess.check_output(["/usr/local/cuda/bin/nvcc", "--version"], text=True),
+        "sha256": {
+            f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+            for f in build.iterdir()
+            if f.is_file()
+        },
+    }
+    (build / "build.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(result.stdout)
+    if result.returncode == 0:
+        lib = build / ("lib" + args.target + ".so")
+        for flag, filename in [
+            ("--dump-resource-usage", "resources.txt"),
+            ("--dump-sass", "sass.txt"),
+        ]:
+            report = subprocess.check_output(
+                ["/usr/local/cuda/bin/cuobjdump", flag, str(lib)], text=True
+            )
+            (build / filename).write_text(report)
+    raise SystemExit(result.returncode)
+
+
+if __name__ == "__main__":
+    main()
