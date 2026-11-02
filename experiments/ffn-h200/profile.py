@@ -23,6 +23,7 @@ def main():
             (129, 384, 256, 3),
             (129, 4096, 256, 3),
             (129, 8192, 256, 3),
+            (3, 32896, 128, 3),  # Check the shared weight-scale chunk rollover.
         ]
         for v in range(4, k.variant_count):
             cases.extend([(257, 128, 12288, v), (1025, 256, 2176, v),

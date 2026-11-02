@@ -441,6 +441,7 @@ def main():
         (257, 4096, 12288, False),
         (65, 1024, 128, False),
         (129, 8192, 256, False),
+        (3, 32896, 128, False),  # 257 K groups: weight-scale chunk rollover.
         (7, 256, 256, True),
     ]
     if args.mode == "sanitize":

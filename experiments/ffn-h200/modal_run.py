@@ -11,8 +11,8 @@ import modal
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1] if modal.is_local() else Path("/workspace")
 ART = ROOT / "artifacts/ffn-h200"
-BUILD = os.environ.get("FFN_BUILD", "scale-smem-v9")
-PREVIOUS_BUILD = os.environ.get("FFN_PREVIOUS_BUILD", "explicit-phases-v1")
+BUILD = os.environ.get("FFN_BUILD", "scale-tma-dg-v1")
+PREVIOUS_BUILD = os.environ.get("FFN_PREVIOUS_BUILD", "scale-smem-v9")
 SANITIZER = "/tools/compute-sanitizer/compute-sanitizer"
 DG_COMMIT = "5081f8513af57e61696de4f4f04b0e707ffb503e"
 if modal.is_local():
@@ -164,7 +164,8 @@ def _run_gpu(mode: str, deepgemm: bool, tool: str, max_seconds: int):
             "off",
             "--nvtx",
             "--launch-count",
-            {"ncu-detail": "8", "ncu-silu": "4", "ncu-compare": "2"}[tool],
+            # Current variants 2/3 each add a scale-transpose kernel before fused_ffn.
+            {"ncu-detail": "10", "ncu-silu": "4", "ncu-compare": "2"}[tool],
             "--section",
             "SpeedOfLight",
             "--section",
@@ -189,7 +190,7 @@ def _run_gpu(mode: str, deepgemm: bool, tool: str, max_seconds: int):
             "--force-overwrite",
             "-o",
             "/tmp/profile",
-        ] + cmd
+        ] + (["--kernel-name", "regex:fused_ffn"] if tool == "ncu-compare" else []) + cmd
     elif tool == "ncu":
         cmd = [
             "/usr/local/cuda/bin/ncu",
@@ -232,6 +233,8 @@ def _run_gpu(mode: str, deepgemm: bool, tool: str, max_seconds: int):
             "97",
             "--kernel-name",
             "kns=fused_ffn",
+            "--kernel-name",
+            "kns=transpose_x_scales",
         ] + cmd
     commands = [(tool, cmd)]
     if tool == "checks":
@@ -247,6 +250,8 @@ def _run_gpu(mode: str, deepgemm: bool, tool: str, max_seconds: int):
                     "97",
                     "--kernel-name",
                     "kns=fused_ffn",
+                    "--kernel-name",
+                    "kns=transpose_x_scales",
                 ]
                 + cmd,
             )

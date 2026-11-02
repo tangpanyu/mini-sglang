@@ -1,8 +1,8 @@
 #include "ffn.h"
 #include "tile_order.h"
 #include <cuda_bf16.h>
+#include <cuda.h>
 #include <cute/tensor.hpp>
-#include <cute/arch/copy_sm80.hpp>
 #include <cute/atom/copy_traits_sm90_tma.hpp>
 #include <cutlass/arch/reg_reconfig.h>
 #include <cutlass/pipeline/sm90_pipeline.hpp>
@@ -19,27 +19,43 @@ struct Config {
   struct Storage {
     alignas(128) Fp8 x[cosize_v<LayoutX>];
     alignas(128) Fp8 w[cosize_v<LayoutX>];
-    float scale_x[Stages][128];
-    float scale_w[Stages];
+    alignas(128) float scale_x[Stages][128];
+    float scale_g[256];
+    float scale_u[256];
     typename Pipeline::SharedStorage pipeline;
   };
 };
 __device__ __forceinline__ float bf16(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+// Both math WGs must finish using the previous chunk before any lane overwrites it.
+// Unlike a fixed-size whole-K cache, chunking also supports D > 256 * 128.
 template <class Storage>
-__device__ __forceinline__ void load_scales(Storage& sm, int s, int tm, int tn, int k,
-                                           const FfnArgs& a, const float* weights,
-                                           bool leader, uint64_t* barrier) {
-  int nk = a.d / 128;
-#pragma unroll
-  for (int r = threadIdx.x % 32; r < 128; r += 32) {
-    int row = tm * 128 + r;
-    int offset = row < a.m ? row * nk + k : 0;
-    SM80_CP_ASYNC_CACHEALWAYS_ZFILL<float>::copy(a.sx[offset], sm.scale_x[s][r], row < a.m);
+__device__ __forceinline__ void load_weight_scales(Storage& sm, int tn, int k, int nk,
+                                                   const FfnArgs& a) {
+  cutlass::arch::NamedBarrier::sync(256, 0);
+  int i = k + threadIdx.x;
+  if (i < nk) {
+    sm.scale_g[threadIdx.x] = a.sg[size_t(tn) * nk + i];
+    sm.scale_u[threadIdx.x] = a.su[size_t(tn) * nk + i];
   }
-  if (leader) SM80_CP_ASYNC_CACHEALWAYS<float>::copy(weights[tn * nk + k], sm.scale_w[s]);
-  cp_async_fence();
-  cp_async_wait<0>();
-  cutlass::arch::ClusterBarrier::arrive(barrier);
+  cutlass::arch::NamedBarrier::sync(256, 0);
+}
+
+// Convert [M, K/128] row-major to [K/128, padded_M] for a contiguous TMA tile.
+// The descriptor uses the logical M, so TMA zero-fills the final partial tile.
+__global__ void transpose_x_scales(const float* src, float* dst, int m, int nk, int padded_m) {
+  __shared__ float tile[32][33];
+  int x = blockIdx.x * 32 + threadIdx.x;
+  int y = blockIdx.y * 32 + threadIdx.y;
+#pragma unroll
+  for (int j = 0; j < 32; j += 8)
+    if (x < nk && y + j < m) tile[threadIdx.y + j][threadIdx.x] = src[size_t(y + j) * nk + x];
+  __syncthreads();
+  int row = blockIdx.y * 32 + threadIdx.x;
+  int k = blockIdx.x * 32 + threadIdx.y;
+#pragma unroll
+  for (int j = 0; j < 32; j += 8)
+    if (row < m && k + j < nk)
+      dst[size_t(k + j) * padded_m + row] = tile[threadIdx.x][threadIdx.y + j];
 }
 template <int R, class Tensor>
 __device__ __forceinline__ void activate_row(Tensor& g) {
@@ -83,7 +99,8 @@ __device__ __forceinline__ void quant_row(const Tensor& h, Coord coord, int tm, 
 template <int Variant, int Stages, class TmaX, class TmaW>
 __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ const TmaX tx,
                                                  __grid_constant__ const TmaW tg,
-                                                 __grid_constant__ const TmaW tu) {
+                                                 __grid_constant__ const TmaW tu,
+                                                 __grid_constant__ const TmaDescriptor ts) {
   using C = Config<Stages>;
   using Pipeline = typename C::Pipeline;
   constexpr bool silu_overlap = Variant != 0;
@@ -96,11 +113,11 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
   typename Pipeline::Params pp{};
   pp.role = wg < 2 ? Pipeline::ThreadCategory::Consumer : Pipeline::ThreadCategory::Producer;
   pp.is_leader = wg == 2 && leader;
-  // TMA 代表和 32 个 scale lane 发布；256 个消费者各自释放。
-  pp.num_producers = 33;
+  // One TMA producer issues X, W and X-scale; all consumers release each stage.
+  pp.num_producers = 1;
   pp.num_consumers = 256;
   pp.initializing_warp = 8;
-  pp.transaction_bytes = 32768;
+  pp.transaction_bytes = 32768 + 128 * sizeof(float);
   Pipeline pipe(sm.pipeline, pp, Shape<_1, _1, _1>{});
   __syncthreads();
   auto sx = make_tensor(make_smem_ptr(sm.x), typename C::LayoutX{});
@@ -108,7 +125,7 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
   int nk = __shfl_sync(0xffffffff, a.d / 128, 0);
   int nn = a.n / 128, tasks = ((a.m + 127) / 128) * nn;
   if (wg == 2) {
-    cutlass::arch::warpgroup_reg_dealloc<24>();
+    cutlass::arch::warpgroup_reg_dealloc<40>();
     if (leader) {
       auto state = cutlass::make_producer_start_state<Pipeline>();
       auto mx = tx.get_tma_tensor(make_shape(a.m, a.d));
@@ -130,6 +147,8 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
           int s = state.index();
           copy(tx.with(*b), xsrc(_, _, _, k), xdst(_, _, _, s));
           copy(tg.with(*b), gsrc(_, _, _, k), gdst(_, _, _, s));
+          SM90_TMA_LOAD_2D::copy(&ts, b, static_cast<uint64_t>(TMA::CacheHintSm90::EVICT_NORMAL),
+                                 sm.scale_x[s], tm * 128, k);
           ++state;
         }
         // up
@@ -139,32 +158,15 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
           int s = state.index();
           copy(tx.with(*b), xsrc(_, _, _, k), xdst(_, _, _, s));
           copy(tu.with(*b), usrc(_, _, _, k), udst(_, _, _, s));
-          ++state;
-        }
-      }
-      pipe.producer_tail(state);
-    } else if (threadIdx.x / 32 == 9) {
-      // 生产者的第二个 warp 提前搬 scale，与 TMA 共用 full/empty 屏障。
-      auto state = cutlass::make_producer_start_state<Pipeline>();
-      for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
-        auto tile = tile_coord<(Variant >= 2)>(task, (a.m + 127) / 128, nn);
-        for (int k = 0; k < nk; ++k) {
-          pipe.producer_acquire(state);
-          load_scales(sm, state.index(), tile.m, tile.n, k, a, a.sg, elected,
-                      pipe.producer_get_barrier(state));
-          ++state;
-        }
-        for (int k = 0; k < nk; ++k) {
-          pipe.producer_acquire(state);
-          load_scales(sm, state.index(), tile.m, tile.n, k, a, a.su, elected,
-                      pipe.producer_get_barrier(state));
+          SM90_TMA_LOAD_2D::copy(&ts, b, static_cast<uint64_t>(TMA::CacheHintSm90::EVICT_NORMAL),
+                                 sm.scale_x[s], tm * 128, k);
           ++state;
         }
       }
       pipe.producer_tail(state);
     }
   } else {
-    cutlass::arch::warpgroup_reg_alloc<240>();
+    cutlass::arch::warpgroup_reg_alloc<232>();
     typename C::Mma mma;
     auto thr = mma.get_slice(threadIdx.x);
     auto coord = thr.partition_C(make_identity_tensor(Shape<_128, _128>{}));
@@ -182,6 +184,7 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
       // gate：完整归约，期间可写出上一任务的 H。
       clear(acc);
       for (int k = 0; k < nk; ++k) {
+        if (k % 256 == 0) load_weight_scales(sm, tn, k, nk, a);
         pipe.consumer_wait(state);
         int s = state.index();
         mma.accumulate_ = GMMA::ScaleOut::Zero;
@@ -193,7 +196,7 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
           mma.accumulate_ = GMMA::ScaleOut::One;
         }
         warpgroup_commit_batch();
-        float ws = sm.scale_w[s];
+        float ws = sm.scale_g[k % 256];
         float sf0 = sm.scale_x[s][get<0>(coord(0))] * ws;
         float sf1 = sm.scale_x[s][get<0>(coord(2))] * ws;
         if constexpr (cross_overlap) {
@@ -229,6 +232,7 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
       // up：提交 WGMMA，在等待前处理已完成 gate 的 SiLU。
       clear(acc);
       for (int k = 0; k < nk; ++k) {
+        if (nk > 256 && k % 256 == 0) load_weight_scales(sm, tn, k, nk, a);
         pipe.consumer_wait(state);
         int s = state.index();
         mma.accumulate_ = GMMA::ScaleOut::Zero;
@@ -240,7 +244,7 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
           mma.accumulate_ = GMMA::ScaleOut::One;
         }
         warpgroup_commit_batch();
-        float ws = sm.scale_w[s];
+        float ws = sm.scale_u[k % 256];
         float sf0 = sm.scale_x[s][get<0>(coord(0))] * ws;
         float sf1 = sm.scale_x[s][get<0>(coord(2))] * ws;
 
@@ -303,10 +307,40 @@ int launch(const FfnArgs& a, cudaStream_t stream) {
   auto err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                   sizeof(typename C::Storage));
   if (err != cudaSuccess) return err;
+
+  // Stream-ordered scratch also works under graph capture. Its lifetime is
+  // bounded by the transpose and the fused kernel on this stream.
+  int nk = a.d / 128;
+  int padded_m = (a.m + 3) / 4 * 4;
+  float* transposed = nullptr;
+  err = cudaMallocAsync(&transposed, size_t(padded_m) * nk * sizeof(float), stream);
+  if (err != cudaSuccess) return err;
+
+  alignas(64) TmaDescriptor ts{};
+  cuuint64_t dims[2] = {static_cast<cuuint64_t>(a.m), static_cast<cuuint64_t>(nk)};
+  cuuint64_t strides[1] = {static_cast<cuuint64_t>(padded_m) * sizeof(float)};
+  cuuint32_t box[2] = {128, 1}, element_strides[2] = {1, 1};
+  CUresult descriptor_result = cuTensorMapEncodeTiled(
+      &ts, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 2, transposed, dims, strides, box,
+      element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+      CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (descriptor_result != CUDA_SUCCESS) {
+    cudaFreeAsync(transposed, stream);
+    return cudaErrorInvalidValue;
+  }
+  transpose_x_scales<<<dim3((nk + 31) / 32, (a.m + 31) / 32), dim3(32, 8), 0, stream>>>(
+      a.sx, transposed, a.m, nk, padded_m);
+  err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    cudaFreeAsync(transposed, stream);
+    return err;
+  }
   int tasks = ((a.m + 127) / 128) * (a.n / 128), blocks = tasks;
   if constexpr (Variant >= 2) blocks = tasks < 132 ? tasks : 132;
-  kernel<<<blocks, 384, sizeof(typename C::Storage), stream>>>(a, tx, tg, tu);
-  return cudaGetLastError();
+  kernel<<<blocks, 384, sizeof(typename C::Storage), stream>>>(a, tx, tg, tu, ts);
+  err = cudaGetLastError();
+  auto free_err = cudaFreeAsync(transposed, stream);
+  return err != cudaSuccess ? err : free_err;
 }
 extern "C" int ffn_run(const FfnArgs* a, int variant, cudaStream_t stream) {
   if (!a || a->m <= 0 || a->d <= 0 || a->n <= 0 || a->d % 128 || a->n % 128 || !(a->limit > 0))
