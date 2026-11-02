@@ -14,12 +14,16 @@ int main() {
     for (int r = 0; r < 2; ++r) {
       int row = get<0>(c(r * 2));
       assert(row / 64 == t / 128);
-      for (int j = 0; j < 16; ++j)
+      for (int j = 0; j < 16; ++j) {
+        int col0 = get<1>(c(j * 4 + r * 2));
+        int col1 = get<1>(c(j * 4 + r * 2 + 1));
+        assert(col0 % 2 == 0 && col1 == col0 + 1);
         for (int p = 0; p < 2; ++p) {
           int i = j * 4 + r * 2 + p;
           assert(get<0>(c(i)) == row);
           ++coverage[row * 128 + get<1>(c(i))];
         }
+      }
       for (int peer = 0; peer < 4; ++peer) {
         auto cp = mma.get_slice((t / 4) * 4 + peer)
                       .partition_C(make_identity_tensor(Shape<_128, _128>{}));
@@ -40,5 +44,6 @@ int main() {
     }
   }
   std::cout << "PASS: 16384 unique outputs; WG row ownership and 4-lane amax groups\n";
+  std::cout << "PASS: every FP8 store pair is adjacent and begins at an even column\n";
   std::cout << "PASS: grouped tile traversal covers every output once, including tails\n";
 }

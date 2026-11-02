@@ -2,6 +2,7 @@
 #include "tile_order.h"
 #include <cuda_bf16.h>
 #include <cuda.h>
+#include <cstdint>
 #include <cute/tensor.hpp>
 #include <cute/atom/copy_traits_sm90_tma.hpp>
 #include <cutlass/arch/reg_reconfig.h>
@@ -69,7 +70,7 @@ __device__ __forceinline__ void activate_row(Tensor& g) {
     }
   }
 }
-template <int R, class Tensor, class Coord>
+template <int R, bool Packed, class Tensor, class Coord>
 __device__ __forceinline__ void quant_row(const Tensor& h, Coord coord, int tm, int tn,
                                           const FfnArgs& a) {
   // 4 lane 合作归约同一行的完整 128 列。
@@ -85,18 +86,36 @@ __device__ __forceinline__ void quant_row(const Tensor& h, Coord coord, int tm, 
   int row = tm * 128 + get<0>(coord(R * 2));
   if (row < a.m) {
     if (threadIdx.x % 4 == 0) a.scale[row * (a.n / 128) + tn] = scale;
+    // Every pair is adjacent and starts at an even column (layout probe).
+    // Preserve byte stores when the caller supplies an unaligned output base.
+    if constexpr (Packed) {
 #pragma unroll
-    for (int c = 0; c < 16; ++c) {
+      for (int c = 0; c < 16; ++c) {
+        int i = c * 4 + R * 2;
+        int col = tn * 128 + get<1>(coord(i));
+        float q0 = fminf(fmaxf(h(i) / scale, -448.0f), 448.0f);
+        float q1 = fminf(fmaxf(h(i + 1) / scale, -448.0f), 448.0f);
+        uint16_t packed;
+        asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;"
+                     : "=h"(packed) : "f"(q1), "f"(q0));
+        Fp8* out = a.out + row * a.n + col;
+        asm volatile("{ .reg .u64 addr; cvta.to.global.u64 addr, %0; "
+                     "st.global.u16 [addr], %1; }" : : "l"(out), "h"(packed) : "memory");
+      }
+    } else {
 #pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        int i = c * 4 + R * 2 + j, col = tn * 128 + get<1>(coord(i));
-        a.out[row * a.n + col] = Fp8(fminf(fmaxf(h(i) / scale, -448.0f), 448.0f));
+      for (int c = 0; c < 16; ++c) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          int i = c * 4 + R * 2 + j, col = tn * 128 + get<1>(coord(i));
+          a.out[row * a.n + col] = Fp8(fminf(fmaxf(h(i) / scale, -448.0f), 448.0f));
+        }
       }
     }
   }
 }
 // 0 单 tile 串行，1 up/SiLU，2 多 tile 串行，3 多 tile 两处重叠。
-template <int Variant, int Stages, class TmaX, class TmaW>
+template <int Variant, int Stages, bool Packed, class TmaX, class TmaW>
 __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ const TmaX tx,
                                                  __grid_constant__ const TmaW tg,
                                                  __grid_constant__ const TmaW tu,
@@ -201,8 +220,8 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
         float sf1 = sm.scale_x[s][get<0>(coord(2))] * ws;
         if constexpr (cross_overlap) {
           if (has_pending) {
-            if (k == 0) quant_row<0>(pending, coord, old_tm, old_tn, a);
-            if (k == 1) quant_row<1>(pending, coord, old_tm, old_tn, a);
+            if (k == 0) quant_row<0, Packed>(pending, coord, old_tm, old_tn, a);
+            if (k == 1) quant_row<1, Packed>(pending, coord, old_tm, old_tn, a);
           }
         }
         warpgroup_wait<0>();
@@ -215,7 +234,7 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
         }
       }
       if constexpr (cross_overlap) {
-        if (has_pending && nk == 1) quant_row<1>(pending, coord, old_tm, old_tn, a);
+        if (has_pending && nk == 1) quant_row<1, Packed>(pending, coord, old_tm, old_tn, a);
       }
 #pragma unroll
       for (int i = 0; i < size(acc); ++i) {
@@ -276,8 +295,8 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
         if (a.debug_h && row < a.m) a.debug_h[row * a.n + col] = pending(i);
       }
       if constexpr (!cross_overlap) {
-        quant_row<0>(pending, coord, tm, tn, a);
-        quant_row<1>(pending, coord, tm, tn, a);
+        quant_row<0, Packed>(pending, coord, tm, tn, a);
+        quant_row<1, Packed>(pending, coord, tm, tn, a);
       }
       has_pending = true;
       old_tm = tm;
@@ -285,8 +304,8 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
     }
     if constexpr (cross_overlap) {
       if (has_pending) {
-        quant_row<0>(pending, coord, old_tm, old_tn, a);
-        quant_row<1>(pending, coord, old_tm, old_tn, a);
+        quant_row<0, Packed>(pending, coord, old_tm, old_tn, a);
+        quant_row<1, Packed>(pending, coord, old_tm, old_tn, a);
       }
     }
   }
@@ -297,13 +316,13 @@ auto make_load(const Fp8* ptr, int rows, int cols, Layout layout) {
       make_tensor(make_gmem_ptr(ptr), make_layout(make_shape(rows, cols), make_stride(cols, _1{})));
   return make_tma_copy(SM90_TMA_LOAD{}, g, layout);
 }
-template <int Variant>
+template <int Variant, bool Packed>
 int launch(const FfnArgs& a, cudaStream_t stream) {
   using C = Config<>;
   auto layout = typename C::LayoutX{}(_, _, 0);
   auto tx = make_load(a.x, a.m, a.d, layout), tg = make_load(a.wg, a.n, a.d, layout),
        tu = make_load(a.wu, a.n, a.d, layout);
-  auto kernel = fused_ffn<Variant, 3, decltype(tx), decltype(tg)>;
+  auto kernel = fused_ffn<Variant, 3, Packed, decltype(tx), decltype(tg)>;
   auto err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                   sizeof(typename C::Storage));
   if (err != cudaSuccess) return err;
@@ -345,15 +364,16 @@ int launch(const FfnArgs& a, cudaStream_t stream) {
 extern "C" int ffn_run(const FfnArgs* a, int variant, cudaStream_t stream) {
   if (!a || a->m <= 0 || a->d <= 0 || a->n <= 0 || a->d % 128 || a->n % 128 || !(a->limit > 0))
     return cudaErrorInvalidValue;
+  const bool packed = (reinterpret_cast<uintptr_t>(a->out) & 1u) == 0;
   switch (variant) {
     case 0:
-      return launch<0>(*a, stream);
+      return packed ? launch<0, true>(*a, stream) : launch<0, false>(*a, stream);
     case 1:
-      return launch<1>(*a, stream);
+      return packed ? launch<1, true>(*a, stream) : launch<1, false>(*a, stream);
     case 2:
-      return launch<2>(*a, stream);
+      return packed ? launch<2, true>(*a, stream) : launch<2, false>(*a, stream);
     case 3:
-      return launch<3>(*a, stream);
+      return packed ? launch<3, true>(*a, stream) : launch<3, false>(*a, stream);
     default:
       return cudaErrorInvalidValue;
   }

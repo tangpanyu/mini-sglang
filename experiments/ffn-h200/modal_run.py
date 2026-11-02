@@ -11,8 +11,8 @@ import modal
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1] if modal.is_local() else Path("/workspace")
 ART = ROOT / "artifacts/ffn-h200"
-BUILD = os.environ.get("FFN_BUILD", "scale-tma-dg-v1")
-PREVIOUS_BUILD = os.environ.get("FFN_PREVIOUS_BUILD", "scale-smem-v9")
+BUILD = os.environ.get("FFN_BUILD", "quant-pair-specialized-v2")
+PREVIOUS_BUILD = os.environ.get("FFN_PREVIOUS_BUILD", "scale-tma-dg-v1")
 SANITIZER = "/tools/compute-sanitizer/compute-sanitizer"
 DG_COMMIT = "5081f8513af57e61696de4f4f04b0e707ffb503e"
 if modal.is_local():
