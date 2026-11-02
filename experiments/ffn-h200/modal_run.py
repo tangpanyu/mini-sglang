@@ -359,6 +359,9 @@ def main(
         raise ValueError("Invalid label")
     if (out / (label + ".json")).exists():
         raise RuntimeError("Refuse to overwrite run")
+    ncu_report = out / (label + ".ncu-rep")
+    if tool.startswith("ncu") and (ncu_report.exists() or ncu_report.is_symlink()):
+        raise RuntimeError(f"Refuse to overwrite NCU report: {ncu_report}")
     ledger_path = ART / "budget-ledger.json"
     ledger = (
         json.loads(ledger_path.read_text())
@@ -408,7 +411,11 @@ def main(
     ledger_path.write_text(json.dumps(ledger, indent=2) + "\n")
     result = (run_gpu_full if tool == "ncu-full" else run_gpu).remote(mode, deepgemm, tool)
     for name, content in result.pop("files", {}).items():
-        (out / (label + "-" + name)).write_bytes(content)
+        destination = ncu_report if name == "profile.ncu-rep" else out / (label + "-" + name)
+        destination.write_bytes(content)
+        if name == "profile.ncu-rep":
+            result["ncu_report"] = str(destination.relative_to(ROOT))
+            print("NCU REPORT", destination)
     (out / (label + ".json")).write_text(json.dumps(result, indent=2) + "\n")
     (out / (label + ".log")).write_text(result["log"])
     row.update(seconds=result["seconds"], returncode=result["returncode"])
