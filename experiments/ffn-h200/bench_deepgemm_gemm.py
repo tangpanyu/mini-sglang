@@ -5,6 +5,7 @@ The custom no-epilogue diagnostic intentionally does not write its GEMM output;
 DeepGEMM writes a complete BF16 gate/up tensor, so their work is not identical.
 """
 
+import argparse
 import hashlib
 import json
 import os
@@ -17,6 +18,9 @@ from bench import Kernels, inputs, metrics, timing
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("bench", "profile"), default="bench")
+    args = parser.parse_args()
     m, d, n = 2048, 4096, 12288
     tensors, w, sw = inputs(m, d, n)
     x, _, _, sx, _, _ = tensors
@@ -98,9 +102,33 @@ def main():
         "deepgemm_scale_and_gemm": deepgemm_gemm,
         "deepgemm_scale_gemm_epilogue": deepgemm_full,
     }
-    stats = timing(functions, rounds=7, samples=16, repeats=5)
+    if args.mode == "profile":
+        # Both scale-layout kernels are inside the profiling range. Keep input
+        # generation, JIT, correctness checks, and SiLU/quantization outside it.
+        selected = ("deepgemm_scale_and_gemm", "our_gemm_scale_no_output")
+        for name in selected:
+            for _ in range(2):
+                functions[name]()
+        torch.cuda.synchronize()
+        torch.cuda.profiler.start()
+        try:
+            for name in selected:
+                torch.cuda.nvtx.range_push(name)
+                try:
+                    functions[name]()
+                    torch.cuda.synchronize()
+                finally:
+                    torch.cuda.nvtx.range_pop()
+        finally:
+            torch.cuda.profiler.stop()
+        stats = {}
+    else:
+        selected = tuple(functions)
+        stats = timing(functions, rounds=7, samples=16, repeats=5)
     result = {
         "status": "pass",
+        "mode": args.mode,
+        "paths": list(selected),
         "shape_m_d_i": [m, d, n],
         "device": str(torch.cuda.get_device_properties()),
         "deepgemm_version": deep_gemm.__version__,
@@ -118,9 +146,11 @@ def main():
             "Times exclude initial input generation and static weight concatenation."
         ),
     }
-    Path("/tmp/profile.deepgemm-gemm-bench.json").write_text(json.dumps(result, indent=2) + "\n")
+    Path(f"/tmp/profile.deepgemm-gemm-{args.mode}.json").write_text(json.dumps(result, indent=2) + "\n")
     print("CHECKS", json.dumps(checks), flush=True)
-    print("BENCH", {key: round(value["median_us"], 3) for key, value in stats.items()}, flush=True)
+    if stats:
+        print("BENCH", {key: round(value["median_us"], 3) for key, value in stats.items()}, flush=True)
+    print("PASS", args.mode, flush=True)
 
 
 if __name__ == "__main__":

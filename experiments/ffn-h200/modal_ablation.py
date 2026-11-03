@@ -60,6 +60,14 @@ def execute(mode, variants, label):
         commands = [("benchmark", driver + ["--mode", "bench"] + options)]
     elif mode == "deepgemm-bench":
         commands = [("deepgemm_benchmark", ["python", "-u", "/experiment/bench_deepgemm_gemm.py"])]
+    elif mode == "deepgemm-profile":
+        commands = [("ncu_full", [
+            "/usr/local/cuda/bin/ncu", "--set", "full", "--clock-control", "none",
+            "--target-processes", "all", "--profile-from-start", "off", "--nvtx",
+            "--import-source", "yes", "--source-folders", "/ablation-source,/opt/DeepGEMM,/cache/deepgemm",
+            "--csv", "--log-file", "/tmp/ncu.csv", "--force-overwrite", "-o", "/tmp/profile",
+            "python", "-u", "/experiment/bench_deepgemm_gemm.py", "--mode", "profile",
+        ])]
     elif mode == "sanitize":
         commands = [(name, [base.SANITIZER, "--tool", name, "--error-exitcode", "97",
                             "--kernel-name", "kns=fused_ffn", "--kernel-name", "kns=transpose_x_scales"]
@@ -104,7 +112,14 @@ def execute(mode, variants, label):
         print(output[-8000:], flush=True)
         if code:
             break
-    if mode in ("profile", "pipeline-profile") and checked[-1]["returncode"] == 0:
+    if mode == "deepgemm-profile" and checked[-1]["returncode"] == 0:
+        # Preserve the pinned implementation and its license for local reading.
+        subprocess.run([
+            "git", "-C", "/opt/DeepGEMM", "archive", "--format=tar",
+            "--output=/tmp/profile.deepgemm-sources.tar", base.DG_COMMIT,
+            "csrc", "deep_gemm/include", "deep_gemm/__init__.py", "LICENSE",
+        ], check=True, timeout=10)
+    if mode in ("profile", "pipeline-profile", "deepgemm-profile") and checked[-1]["returncode"] == 0:
         try:
             command = ["python", "/experiment/remote_ncu_summary.py", "/tmp/profile.ncu-rep", "/tmp/profile.ncu-summary.json"]
             proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -156,7 +171,7 @@ def ablation_main(mode: str = "prepare", label: str = "", variants: str = ""):
     print("CPU PREFLIGHT PASS", check, flush=True)
     if mode == "prepare":
         return
-    if mode not in ("validate", "bench", "deepgemm-bench", "sanitize", "profile", "pipeline-validate", "pipeline-bench",
+    if mode not in ("validate", "bench", "deepgemm-bench", "deepgemm-profile", "sanitize", "profile", "pipeline-validate", "pipeline-bench",
                     "pipeline-sanitize", "pipeline-profile") or not re.fullmatch(r"[a-z0-9_-]+", label):
         raise ValueError("mode or label")
     if any((out / (label + suffix)).exists() for suffix in (".json", ".log", ".ncu-rep")):
