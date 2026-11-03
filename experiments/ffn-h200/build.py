@@ -17,12 +17,13 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--name", required=True)
     p.add_argument("--cutlass", type=Path, default=Path("/home/tpy/reps/cutlass"))
-    p.add_argument("--target", choices=["ffn", "cutlass_baseline"], default="ffn")
+    p.add_argument("--target", choices=["ffn", "ffn_ablation", "cutlass_baseline"], default="ffn")
     args = p.parse_args()
     build = ROOT / "artifacts/ffn-h200/builds" / args.name
     build.mkdir(parents=True, exist_ok=False)
     for src in (HERE / (args.target + ".cu"), *HERE.glob("*.h")):
         shutil.copy2(src, build)
+    library = "libffn.so" if args.target == "ffn_ablation" else "lib" + args.target + ".so"
     command = [
         "/usr/local/cuda/bin/nvcc",
         "-std=c++17",
@@ -39,7 +40,7 @@ def main():
         "-I" + str(args.cutlass / "tools/util/include"),
         str(build / (args.target + ".cu")),
         "-o",
-        str(build / ("lib" + args.target + ".so")),
+        str(build / library),
         "-lcuda",
     ]
     start = time.monotonic()
@@ -68,7 +69,7 @@ def main():
     (build / "build.json").write_text(json.dumps(meta, indent=2) + "\n")
     print(result.stdout)
     if result.returncode == 0:
-        lib = build / ("lib" + args.target + ".so")
+        lib = build / library
         for flag, filename in [
             ("--dump-resource-usage", "resources.txt"),
             ("--dump-sass", "sass.txt"),
