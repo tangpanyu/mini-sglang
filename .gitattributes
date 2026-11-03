@@ -2,3 +2,5 @@
 python/minisgl/kernel/glm/sglang-sm80-reference.patch -whitespace
 # Preserve the extracted upstream source's trailing blank line.
 python/minisgl/kernel/glm/mhc_sglang.py whitespace=-blank-at-eof
+# CuAssembler patch context retains upstream line endings and whitespace.
+experiments/ffn-h200/third_party/cuassembler/cuda13.patch -whitespace
