@@ -80,7 +80,8 @@ struct Modules {
     DRIVER(cuModuleGetFunction(&rotated, original, rt));
     DRIVER(cuModuleGetFunction(&patch2, pairs2, rt));
     if (pairs3) DRIVER(cuModuleGetFunction(&patch3, pairs3, rt));
-    if (extra) DRIVER(cuModuleGetFunction(&extra_fn, extra, rt));
+    if (extra) DRIVER(cuModuleGetFunction(&extra_fn, extra,
+        std::getenv("SASS_PROBE_EXTRA_DIRECT") ? dr : rt));
     DRIVER(cuModuleGetFunction(&group16direct, original, gd));
     DRIVER(cuModuleGetFunction(&group16rotated, original, gr));
     for (auto f : {direct, rotated, patch2}) {
@@ -103,7 +104,9 @@ void check(const Modules& m, Buffers& d, bool lite) {
   int comparisons = 0;
   double maximum_error = 0;
   const double reference_rtol = std::getenv("SASS_INPUT_CASE") ? 2e-5 : 2e-6;
-  const std::vector<int> rounds_list = lite ? std::vector<int>{1,2,17} : std::vector<int>{1,2,17,1024};
+  const std::vector<int> rounds_list = std::getenv("SASS_PROBE_TAIL_CASES") ?
+      std::vector<int>{1,2,3,4,5,6,7,8,9,15,16,17} :
+      (lite ? std::vector<int>{1,2,17} : std::vector<int>{1,2,17,1024});
   const std::vector<int> amounts = lite ? std::vector<int>{0,1,16} :
       std::vector<int>{0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
   for (int rounds : rounds_list) {
@@ -183,7 +186,10 @@ std::vector<Cell> cells(const Modules& m) {
       const char* name = std::getenv("SASS_PROBE_VARIANT_NAME");
       result.push_back({name ? name : "sass3",m.patch3,stride});
     }
-    if (m.extra_fn) result.push_back({"extra",m.extra_fn,stride});
+    if (m.extra_fn) {
+      const char* name = std::getenv("SASS_PROBE_EXTRA_NAME");
+      result.push_back({name ? name : "extra",m.extra_fn,stride});
+    }
     result.push_back({"group16_direct",m.group16direct,stride});
     result.push_back({"group16_rotated",m.group16rotated,stride});
   }
