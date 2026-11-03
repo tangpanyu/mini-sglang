@@ -34,6 +34,7 @@ def check_image():
     import torch
 
     paths = {"source": "/ablation-source/ffn_ablation.cu", "driver": "/experiment/bench_ablation.py",
+             "deepgemm_driver": "/experiment/bench_deepgemm_gemm.py",
              "pipeline_driver": "/experiment/bench_scale_pipeline.py",
              "ncu_summary": "/experiment/remote_ncu_summary.py",
              "library": os.environ["FFN_LIBRARY"], "baseline": os.environ["FFN_PREVIOUS_LIBRARY"]}
@@ -57,6 +58,8 @@ def execute(mode, variants, label):
     elif mode == "bench":
         options = ["--shapes", variants, "--rounds", "7"] if variants else []
         commands = [("benchmark", driver + ["--mode", "bench"] + options)]
+    elif mode == "deepgemm-bench":
+        commands = [("deepgemm_benchmark", ["python", "-u", "/experiment/bench_deepgemm_gemm.py"])]
     elif mode == "sanitize":
         commands = [(name, [base.SANITIZER, "--tool", name, "--error-exitcode", "97",
                             "--kernel-name", "kns=fused_ffn", "--kernel-name", "kns=transpose_x_scales"]
@@ -142,6 +145,7 @@ def ablation_main(mode: str = "prepare", label: str = "", variants: str = ""):
     expected = {
         "source": metadata["sha256"]["ffn_ablation.cu"],
         "driver": hashlib.sha256((base.HERE / "bench_ablation.py").read_bytes()).hexdigest(),
+        "deepgemm_driver": hashlib.sha256((base.HERE / "bench_deepgemm_gemm.py").read_bytes()).hexdigest(),
         "pipeline_driver": hashlib.sha256((base.HERE / "bench_scale_pipeline.py").read_bytes()).hexdigest(),
         "ncu_summary": hashlib.sha256((base.HERE / "remote_ncu_summary.py").read_bytes()).hexdigest(),
         "library": metadata["sha256"]["libffn.so"],
@@ -152,7 +156,7 @@ def ablation_main(mode: str = "prepare", label: str = "", variants: str = ""):
     print("CPU PREFLIGHT PASS", check, flush=True)
     if mode == "prepare":
         return
-    if mode not in ("validate", "bench", "sanitize", "profile", "pipeline-validate", "pipeline-bench",
+    if mode not in ("validate", "bench", "deepgemm-bench", "sanitize", "profile", "pipeline-validate", "pipeline-bench",
                     "pipeline-sanitize", "pipeline-profile") or not re.fullmatch(r"[a-z0-9_-]+", label):
         raise ValueError("mode or label")
     if any((out / (label + suffix)).exists() for suffix in (".json", ".log", ".ncu-rep")):
@@ -174,7 +178,7 @@ def ablation_main(mode: str = "prepare", label: str = "", variants: str = ""):
         raise RuntimeError("GPU reservation budget exhausted")
     snapshot = out / (label + "-harness")
     snapshot.mkdir(exist_ok=False)
-    for name in ("bench_ablation.py", "bench_scale_pipeline.py", "remote_ncu_summary.py", "modal_ablation.py", "bench.py", "modal_run.py"):
+    for name in ("bench_ablation.py", "bench_deepgemm_gemm.py", "bench_scale_pipeline.py", "remote_ncu_summary.py", "modal_ablation.py", "bench.py", "modal_run.py"):
         shutil.copy2(base.HERE / name, snapshot / name)
     shutil.copy2(base.ART / "builds" / BUILD / "ffn_ablation.cu", snapshot / "ffn_ablation.cu")
     row = {"label": label, "app_id": base.app.app_id, "mode": mode, "variants": variants,
