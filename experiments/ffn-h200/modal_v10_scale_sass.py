@@ -1,0 +1,123 @@
+"""One bounded, serial H200 SASS comparison; reports persist before download."""
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import modal
+import modal_run as base
+
+BUILD = "ffn-v10-sass-scale-interleave-v1"
+BUILD_DIR = base.ART/"builds"/BUILD
+image = base.image
+if modal.is_local():
+    manifest = json.loads((BUILD_DIR/"patch.json").read_text())
+    for name, key in (("original", "source_sha256"), ("interleaved", "result_sha256")):
+        assert hashlib.sha256((BUILD_DIR/f"libffn_{name}.so").read_bytes()).hexdigest() == manifest[key]
+    image = image.add_local_dir(BUILD_DIR, "/sass-build", ignore=["extracted", "*.sass", "*.txt"])
+
+
+@base.app.function(image=image, gpu="H200", cpu=2, memory=8192, timeout=240,
+                   retries=0, max_containers=1, scaledown_window=2,
+                   volumes={"/cache": base.cache})
+def run_v10_scale_sass_gpu(label, profile_only=False):
+    started = time.monotonic()
+    out = Path("/cache/v10-scale-sass")/label
+    out.mkdir(parents=True, exist_ok=False)
+    driver = ["python", "-u", "/experiment/bench_v10_scale_sass.py", "--out", str(out), "--mode"]
+    profile_name = "ffn-v10-sass-original-vs-interleaved-m2048-d4096-i12288-full-01"
+    commands = [
+        ("memcheck", [base.SANITIZER, "--tool", "memcheck", "--error-exitcode", "97"] + driver + ["sanity"]),
+        ("bench", driver + ["bench"]),
+        ("ncu", ["/usr/local/cuda/bin/ncu", "--set", "full", "--clock-control", "none",
+                 "--profile-from-start", "off", "--kernel-name", "regex:fused_ffn", "--launch-count", "4",
+                 "--import-source", "yes", "--source-folders", "/sass-build",
+                 "--force-overwrite", "-o", str(out/profile_name)] + driver + ["profile"]),
+    ]
+    if profile_only:
+        commands = commands[-1:]
+    results = []
+    rc = 0
+    for name, command in commands:
+        remaining = 210-(time.monotonic()-started)
+        if remaining <= 1:
+            rc = 124
+            break
+        with (out/f"{name}.log").open("w") as log:
+            try:
+                p = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT,
+                                   timeout=remaining)
+                rc = p.returncode
+            except subprocess.TimeoutExpired:
+                rc = 124
+                log.write("\nBounded subprocess timeout\n")
+        print(name, "returncode", rc, (out/f"{name}.log").read_text()[-4500:], flush=True)
+        results.append({"name": name, "command": command, "returncode": rc})
+        base.cache.commit()
+        if rc:
+            break
+    result = {"returncode": rc, "seconds": time.monotonic()-started, "commands": results,
+              "remote_dir": str(out)}
+    (out/"result.json").write_text(json.dumps(result, indent=2)+"\n")
+    files = {p.name: {"size": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+             for p in out.iterdir() if p.is_file()}
+    (out/"files.json").write_text(json.dumps(files, indent=2)+"\n")
+    base.cache.commit()
+    return dict(result, files=files)
+
+
+@base.app.local_entrypoint()
+def v10_scale_sass_main(label: str, profile_only: bool = False, volume_http_proxy: bool = False):
+    assert re.fullmatch(r"[a-z0-9-]+", label)
+    out = base.ART/"evidence"/label
+    out.mkdir(exist_ok=False)
+    for name in ("patch_v10_scale_sass.py", "bench_v10_scale_sass.py", "modal_v10_scale_sass.py", "bench.py"):
+        shutil.copy2(base.HERE/name, out/name)
+    shutil.copy2(BUILD_DIR/"patch.json", out/"patch.json")
+    ledger_path = base.ART/"budget-ledger.json"
+    ledger = json.loads(ledger_path.read_text())
+    held = sum(c.get("settled_held_usd", c.get("held_usd", c["reserved_usd"])) for c in ledger["calls"])
+    assert held + .40 <= ledger["ceiling_usd"] <= 28
+    row = {"label": label, "app_id": base.app.app_id, "mode": "sass-paired-bench-full-ncu",
+           "build": BUILD, "reserved_usd": .40, "timeout_seconds": 240}
+    ledger["calls"].append(row)
+    ledger["all_apps_stopped"] = False
+    ledger_path.write_text(json.dumps(ledger, indent=2)+"\n")
+    call = run_v10_scale_sass_gpu.spawn(label, profile_only)
+    (out/"call.json").write_text(json.dumps({"call_id": call.object_id, "app_id": base.app.app_id}, indent=2)+"\n")
+    result = call.get(timeout=270)
+    (out/"remote-result.json").write_text(json.dumps(result, indent=2)+"\n")
+    row.update(seconds=result["seconds"], returncode=result["returncode"],
+               held_usd=min(.40, (result["seconds"]+30)*.001305166666666667+.01))
+    ledger_path.write_text(json.dumps(ledger, indent=2)+"\n")
+    if volume_http_proxy:
+        # Modal 1.5.2's volume HTTP session ignores environment proxies. This
+        # process-local workaround was verified on the 21 MB report download.
+        # Keep gRPC direct with MODAL_DISABLE_API_PROXY=1 when using this flag.
+        from modal._utils import http_utils
+        factory = http_utils._http_client_with_tls
+
+        def session_with_proxy(timeout):
+            session = factory(45)
+            session._trust_env = True
+            return session
+
+        http_utils._http_client_with_tls = session_with_proxy
+        # An earlier mount upload may already have created the session.
+        registry = http_utils.ClientSessionRegistry
+        if registry._client_session_active:
+            from aiohttp import ClientTimeout
+            registry._client_session._trust_env = True
+            registry._client_session._timeout = ClientTimeout(total=45)
+    # Download over the Volume API rather than embedding large reports in RPC.
+    for name, meta in result["files"].items():
+        with (out/name).open("wb") as f:
+            for chunk in base.cache.read_file(f"v10-scale-sass/{label}/{name}"):
+                f.write(chunk)
+        assert hashlib.sha256((out/name).read_bytes()).hexdigest() == meta["sha256"], name
+    print("RESULT", result["returncode"], "seconds", result["seconds"], "downloaded_files", len(result["files"]))
+    if result["returncode"]:
+        raise RuntimeError("Experiment failed; logs and partial artifacts preserved")
