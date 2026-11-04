@@ -191,6 +191,9 @@ __global__ void mma_exp_store_volume(const __half* inputs, float* out, float* fi
   store_all(final_c + threadIdx.x * 4, pending);
 }
 
+#ifdef VOLUME_SM_PROBE
+#include "mma_exp_store_sm_probe.cuh"
+#else
 struct Config { const char* name; int family, amount, lane_stride, copy_stride; };
 constexpr Config kConfigs[] = {
   {"width_off",0,0,4,0}, {"width_1_strided",0,1,4,0},
@@ -380,3 +383,4 @@ int main(int argc,char** argv) {
   else if (checks) for (int r : {1,2,17,100,1024}) { check<1>(d,r); check<16>(d,r); check<64>(d,r); }
   else for (int r : {100,1024}) { benchmark<1>(d,r); benchmark<16>(d,r); benchmark<64>(d,r); }
 }
+#endif
