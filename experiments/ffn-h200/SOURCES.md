@@ -2,6 +2,8 @@
 
 `build_wgmma_scale_probe.py` 在构建目录中给固定版本 DeepGEMM `5081f85` 的 `sm90_fp8_gemm_1d2d.cuh` 添加分段时钟和启动相位对照；保留源文件与补丁哈希，不修改原 checkout 或已安装库。`wgmma_scale_probe.cu` 独立实例化相同配置。上游 MIT 许可证见 `licenses/DeepGEMM.txt`。
 
+`build_deepgemm_r2s_probe.py` 与 `deepgemm_r2s_probe.cu` 沿用上述固定来源及启动配置，只给任务边界、最终 BF16 转换、STSM、同步和输出 TMA 提交加时钟。固定输入为 M=2048、N=24576、K=4096，tile 为 256×128×128；每 CTA 最多 12 个任务、8 个计算 warp，时钟最后统一导出。`bench_deepgemm_r2s_probe.py` 检查数值并采集 Graph/NCU，`summarize_deepgemm_r2s_probe.py` 按同一 CTA 的最早起点和最晚终点统计，不能将 8 个 warp 的时间相加。模式 0 的指令及机器码已与 `wgmma-scale-probe-v4` 模式 0 核对一致；模式 1 是有扰动的分段诊断。此实验不修改正式 FFN。
+
 本目录的融合主循环以本地 `docs/ffn.md` 为设计依据，使用 CuTe C++；原来 `/home/tpy/reps/cutlass/ffn.cu` 的学习草稿未修改。最终确认的执行顺序是 gate → up。消费者 WG0/1 沿 token 行分工，WG2 只负责输入 TMA。
 
 - CUTLASS 头文件和 baseline 配置来自本地 commit `91843b71d90737e0a9b86f7d9df213cff5a3526f`。`cutlass_baseline.cu` 改编 example 67 的 Hopper groupwise 配置，scale 粒度为 `(1,128,128)`；保留 BSD-3-Clause 许可证于 `licenses/CUTLASS.txt`。分别编译 M tile=128 和 256、N tile=128、cluster=1×2 的 cooperative 路径。
