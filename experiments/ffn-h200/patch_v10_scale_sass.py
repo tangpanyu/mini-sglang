@@ -1,6 +1,6 @@
 """Patch the measured v10 ELF in place: LDS -> QGMMA4 -> FMUL -> FMUL.
 
-This is intentionally tied to two verified stage-3/stage-5 builds. No assembler, recompilation,
+This is intentionally tied to verified stage-3/stage-5 builds. No assembler, recompilation,
 register renaming, or control-code modification is used. The complete 16-byte
 instructions (including dependency controls) move together. All other bytes,
 including ELF metadata and branch targets, remain identical.
@@ -28,6 +28,15 @@ EXPECTED = {
     0x2b80: (0x0000008710877220, 0x002fe20000400000),
     0x2b90: (0x01e00000141879f3, 0x000fe60008000818),
 }
+EARLY_QUERY_SHA = "53c4ca85fba0db09eaf4bc6720347f2f0407e8046d706938971d3cb799786ec0"
+EARLY_QUERY_EXPECTED = {
+    0x11a0: (0x0000000213027220, 0x041fe20000400000),
+    0x11b0: (0x0000008813137220, 0x002fe20000400000),
+    0x11c0: (0x01e00000141879f3, 0x000fe60008000818),
+    0x2d40: (0x0000000d840d7220, 0x041fe20000400000),
+    0x2d50: (0x0000008784847220, 0x004fe20000400000),
+    0x2d60: (0x01e00000141879f3, 0x000fe60008000818),
+}
 
 
 def sha(data):
@@ -49,13 +58,19 @@ def main():
     p.add_argument("--source", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--stages", type=int, choices=(3, 5), default=3)
+    p.add_argument("--early-query", action="store_true",
+                   help="Patch the hash-bound stage-5 early-barrier-query build")
     args = p.parse_args()
     raw = args.source.read_bytes()
-    assert sha(raw) == SOURCE_SHAS[args.stages], "Refuse to patch a different build"
+    assert not args.early_query or args.stages == 5
+    assert sha(raw) == (EARLY_QUERY_SHA if args.early_query else SOURCE_SHAS[args.stages]), \
+        "Refuse to patch a different build"
     prefix = f".text._Z9fused_ffnILi10ELi{args.stages}ELb1"
     # The verified stage-5 build has the same six instruction encodings at +0x40.
     offset = 0x40 if args.stages == 5 else 0
-    expected = {pc + offset: words for pc, words in EXPECTED.items()}
+    expected = (EARLY_QUERY_EXPECTED if args.early_query else
+                {pc + offset: words for pc, words in EXPECTED.items()})
+    starts = (0x11a0, 0x2d40) if args.early_query else (0x10a0 + offset, 0x2b70 + offset)
     args.out.mkdir(parents=True, exist_ok=True)
     destination = args.out / "libffn_interleaved.so"
     assert not destination.exists(), "Use a new output directory"
@@ -74,10 +89,11 @@ def main():
 
     patched = bytearray(raw)
     mapping = []
-    for start in (0x10a0 + offset, 0x2b70 + offset):
+    for start in starts:
         # FMULs retain their LDS wait masks and remain adjacent (same reuse hint).
         # QGMMA's descriptors are already prepared; its outputs R24..R87 are
-        # disjoint from scale operands R4/R93/R135 or R16/R133/R135.
+        # disjoint from scale operands, including R2/R19/R136 and
+        # R13/R132/R135 in the early-query build.
         for new_pc, old_pc in zip(range(start, start+48, 16),
                                   (start+32, start, start+16)):
             patched[code_start+new_pc:code_start+new_pc+16] = raw[code_start+old_pc:code_start+old_pc+16]
@@ -115,6 +131,7 @@ def main():
     for row in mapping:
         row["sass"] = before[int(row["from_pc"], 16)]
     manifest = {"source": str(args.source.resolve()), "source_sha256": sha(raw), "stages": args.stages,
+                "early_barrier_query": args.early_query,
                 "result_sha256": sha(patched), "function": function,
                 "embedded_elf_offset": base, "code_file_offset": code_start,
                 "code_size": code_size, "changed_bytes": len(changed), "instructions": mapping,

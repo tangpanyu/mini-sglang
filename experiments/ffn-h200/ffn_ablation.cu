@@ -8,6 +8,11 @@
 #include <cute/atom/copy_traits_sm90_tma.hpp>
 #include <cutlass/arch/reg_reconfig.h>
 #include <cutlass/pipeline/sm90_pipeline.hpp>
+// Diagnostic switch: query the next full barrier before promoting this K group.
+// Kept opt-in until the emitted schedule and H200 comparison are validated.
+#ifndef FFN_EARLY_BARRIER_QUERY
+#define FFN_EARLY_BARRIER_QUERY 0
+#endif
 using namespace cute;
 using Fp8 = cutlass::float_e4m3_t;
 
@@ -151,6 +156,7 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
                                                  __grid_constant__ const TmaDescriptor ts) {
   using C = Config<Stages>;
   using Pipeline = typename C::Pipeline;
+  constexpr bool early_query = FFN_EARLY_BARRIER_QUERY && Variant == 10;
   constexpr bool bare = Variant == 10 || Variant == 14 || Variant == 15 || Variant == 16;
   constexpr bool no_silu = bare || Variant == 12;
   constexpr bool silu_overlap = Variant != 0 && Variant != 6 && !no_silu;
@@ -226,6 +232,7 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
     // 同一份寄存器依次保存 G、SiLU(G)、H。
     auto pending = thr.make_fragment_C(coord);
     typename Pipeline::PipelineState state;
+    cutlass::ConsumerToken next_full{cutlass::BarrierStatus::WaitAgain};
     bool has_pending = false;
     int old_tm = 0, old_tn = 0;
     for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
@@ -233,9 +240,11 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
       int tm = tile.m, tn = tile.n;
       // gate：完整归约，期间可写出上一任务的 H。
       clear(acc);
+      next_full = {cutlass::BarrierStatus::WaitAgain};
       for (int k = 0; k < nk; ++k) {
         if (k % 256 == 0) load_weight_scales(sm, tn, k, nk, a);
-        pipe.consumer_wait(state);
+        if constexpr (early_query) pipe.consumer_wait(state, next_full);
+        else pipe.consumer_wait(state);
         int s = state.index();
         mma.accumulate_ = GMMA::ScaleOut::Zero;
         warpgroup_fence_operand(part);
@@ -264,6 +273,11 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
         warpgroup_fence_operand(part);
         pipe.consumer_release(state);
         ++state;
+        if constexpr (early_query) {
+          // Current part/scales are in registers; state now names the next K.
+          // Never query beyond this gate/up loop, including nk == 1.
+          next_full = pipe.consumer_try_wait(state, k + 1 == nk);
+        }
         // Retain both scale loads and multiplications in the no-FMA control.
         // This adds one shared store per thread and K group to all three tests.
         if constexpr (Variant >= 14 && Variant <= 16) {
@@ -325,9 +339,11 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
 
       // up：提交 WGMMA，在等待前处理已完成 gate 的 SiLU。
       clear(acc);
+      next_full = {cutlass::BarrierStatus::WaitAgain};
       for (int k = 0; k < nk; ++k) {
         if (nk > 256 && k % 256 == 0) load_weight_scales(sm, tn, k, nk, a);
-        pipe.consumer_wait(state);
+        if constexpr (early_query) pipe.consumer_wait(state, next_full);
+        else pipe.consumer_wait(state);
         int s = state.index();
         mma.accumulate_ = GMMA::ScaleOut::Zero;
         warpgroup_fence_operand(part);
@@ -356,6 +372,11 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
         warpgroup_fence_operand(part);
         pipe.consumer_release(state);
         ++state;
+        if constexpr (early_query) {
+          // Current part/scales are in registers; state now names the next K.
+          // Never query beyond this gate/up loop, including nk == 1.
+          next_full = pipe.consumer_try_wait(state, k + 1 == nk);
+        }
         // Retain both scale loads and multiplications in the no-FMA control.
         // This adds one shared store per thread and K group to all three tests.
         if constexpr (Variant >= 14 && Variant <= 16) {

@@ -26,6 +26,36 @@ def main():
         "template <int Stages = 5>\nstruct Config {\n  static constexpr int kStages = Stages;")
     s = replace_once(s, "fused_ffn<Variant, 3, Packed, decltype(tx), decltype(tg)>",
         "fused_ffn<Variant, C::kStages, Packed, decltype(tx), decltype(tg)>")
+    s = replace_once(s, "using namespace cute;", """// Diagnostic switch: query the next full barrier before promoting this K group.
+// Kept opt-in until the emitted schedule and H200 comparison are validated.
+#ifndef FFN_EARLY_BARRIER_QUERY
+#define FFN_EARLY_BARRIER_QUERY 0
+#endif
+using namespace cute;""")
+    # Scope this experiment to v10; all other diagnostic variants keep their wait.
+    s = replace_once(s, "  using Pipeline = typename C::Pipeline;",
+        "  using Pipeline = typename C::Pipeline;\n"
+        "  constexpr bool early_query = FFN_EARLY_BARRIER_QUERY && Variant == 10;")
+    s = replace_once(s, "    typename Pipeline::PipelineState state;",
+        "    typename Pipeline::PipelineState state;\n"
+        "    cutlass::ConsumerToken next_full{cutlass::BarrierStatus::WaitAgain};")
+    assert s.count("      clear(acc);\n      for (int k = 0; k < nk; ++k) {") == 2
+    s = s.replace("      clear(acc);\n      for (int k = 0; k < nk; ++k) {",
+        "      clear(acc);\n"
+        "      next_full = {cutlass::BarrierStatus::WaitAgain};\n"
+        "      for (int k = 0; k < nk; ++k) {")
+    assert s.count("        pipe.consumer_wait(state);") == 2
+    s = s.replace("        pipe.consumer_wait(state);",
+        "        if constexpr (early_query) pipe.consumer_wait(state, next_full);\n"
+        "        else pipe.consumer_wait(state);")
+    assert s.count("        pipe.consumer_release(state);\n        ++state;") == 2
+    s = s.replace("        pipe.consumer_release(state);\n        ++state;",
+        "        pipe.consumer_release(state);\n        ++state;\n"
+        "        if constexpr (early_query) {\n"
+        "          // Current part/scales are in registers; state now names the next K.\n"
+        "          // Never query beyond this gate/up loop, including nk == 1.\n"
+        "          next_full = pipe.consumer_try_wait(state, k + 1 == nk);\n"
+        "        }")
     s = replace_once(s,
         "template <int R, bool Packed, bool GuardStore, bool KeepQuant, class Tensor, class Coord>",
         "template <int R, bool Packed, bool GuardStore, bool KeepQuant, bool OmitStore, class Tensor, class Coord>")

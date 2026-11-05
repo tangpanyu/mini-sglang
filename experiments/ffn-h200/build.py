@@ -18,7 +18,11 @@ def main():
     p.add_argument("--name", required=True)
     p.add_argument("--cutlass", type=Path, default=Path("/home/tpy/reps/cutlass"))
     p.add_argument("--target", choices=["ffn", "ffn_ablation", "cutlass_baseline"], default="ffn")
+    p.add_argument("--early-barrier-query", action="store_true",
+                   help="Enable the diagnostic v10 consumer query/promotion overlap")
     args = p.parse_args()
+    if args.early_barrier_query and args.target != "ffn_ablation":
+        p.error("--early-barrier-query requires --target ffn_ablation")
     build = ROOT / "artifacts/ffn-h200/builds" / args.name
     build.mkdir(parents=True, exist_ok=False)
     for src in (HERE / (args.target + ".cu"), *HERE.glob("*.h")):
@@ -43,6 +47,8 @@ def main():
         str(build / library),
         "-lcuda",
     ]
+    if args.early_barrier_query:
+        command.insert(1, "-DFFN_EARLY_BARRIER_QUERY=1")
     start = time.monotonic()
     result = subprocess.run(
         command,
