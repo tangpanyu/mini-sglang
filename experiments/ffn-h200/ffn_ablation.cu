@@ -4,6 +4,13 @@
 #include <cuda_bf16.h>
 #include <cuda.h>
 #include <cstdint>
+#include <type_traits>
+#ifndef FFN_V10_BLOCK_M
+#define FFN_V10_BLOCK_M 0
+#endif
+#ifndef FFN_V10_STAGES
+#define FFN_V10_STAGES 4
+#endif
 #include <cute/tensor.hpp>
 #include <cute/atom/copy_traits_sm90_tma.hpp>
 #include <cutlass/arch/reg_reconfig.h>
@@ -30,9 +37,10 @@ using Fp8 = cutlass::float_e4m3_t;
 
 template <int Stages = 5>
 struct Config {
-  static constexpr int kStages = Stages;
+  static constexpr int kStages = Stages, kBlockM = 128;
   using LayoutX =
       decltype(tile_to_shape(GMMA::Layout_K_SW128_Atom<Fp8>{}, Shape<_128, _128, Int<Stages>>{}));
+  using LayoutW = LayoutX;
   using Mma =
       decltype(make_tiled_mma(SM90_64x128x32_F32E4M3E4M3_SS_TN<>{}, Layout<Shape<_2, _1, _1>>{}));
   using Pipeline = cutlass::PipelineTmaAsync<Stages>;
@@ -519,6 +527,8 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
     }
   }
 }
+#include "ffn_v10_waves.cuh"
+
 template <class Layout>
 auto make_load(const Fp8* ptr, int rows, int cols, Layout layout) {
   auto g =
@@ -527,11 +537,18 @@ auto make_load(const Fp8* ptr, int rows, int cols, Layout layout) {
 }
 template <int Variant, bool Packed>
 int launch(const FfnArgs& a, cudaStream_t stream) {
-  using C = Config<>;
+  using C = std::conditional_t<Variant == 10 && FFN_V10_BLOCK_M != 0,
+      V10WaveConfig<(FFN_V10_BLOCK_M ? FFN_V10_BLOCK_M : 128), FFN_V10_STAGES>, Config<>>;
   auto layout = typename C::LayoutX{}(_, _, 0);
-  auto tx = make_load(a.x, a.m, a.d, layout), tg = make_load(a.wg, a.n, a.d, layout),
-       tu = make_load(a.wu, a.n, a.d, layout);
-  auto kernel = fused_ffn<Variant, C::kStages, Packed, decltype(tx), decltype(tg)>;
+  auto weight_layout = typename C::LayoutW{}(_, _, 0);
+  auto tx = make_load(a.x, a.m, a.d, layout);
+  auto tg = make_load(a.wg, a.n, a.d, weight_layout);
+  auto tu = make_load(a.wu, a.n, a.d, weight_layout);
+  auto kernel = [&] {
+    if constexpr (Variant == 10 && FFN_V10_BLOCK_M != 0)
+      return fused_ffn_v10_waves<C::kBlockM, C::kStages, decltype(tx), decltype(tg)>;
+    else return fused_ffn<Variant, C::kStages, Packed, decltype(tx), decltype(tg)>;
+  }();
   auto err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                   sizeof(typename C::Storage));
   if (err != cudaSuccess) return err;
@@ -547,7 +564,7 @@ int launch(const FfnArgs& a, cudaStream_t stream) {
   alignas(64) TmaDescriptor ts{};
   cuuint64_t dims[2] = {static_cast<cuuint64_t>(a.m), static_cast<cuuint64_t>(nk)};
   cuuint64_t strides[1] = {static_cast<cuuint64_t>(padded_m) * sizeof(float)};
-  cuuint32_t box[2] = {128, 1}, element_strides[2] = {1, 1};
+  cuuint32_t box[2] = {C::kBlockM, 1}, element_strides[2] = {1, 1};
   CUresult descriptor_result = cuTensorMapEncodeTiled(
       &ts, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 2, transposed, dims, strides, box,
       element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
@@ -563,7 +580,7 @@ int launch(const FfnArgs& a, cudaStream_t stream) {
     cudaFreeAsync(transposed, stream);
     return err;
   }
-  int tasks = ((a.m + 127) / 128) * (a.n / 128), blocks = tasks;
+  int tasks = ((a.m + C::kBlockM - 1) / C::kBlockM) * (a.n / 128), blocks = tasks;
   if constexpr (Variant >= 2) blocks = tasks < 132 ? tasks : 132;
   kernel<<<blocks, 384, sizeof(typename C::Storage), stream>>>(a, tx, tg, tu, ts);
   err = cudaGetLastError();

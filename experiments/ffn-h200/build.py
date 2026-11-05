@@ -22,14 +22,19 @@ def main():
                    help="Enable the diagnostic v10 consumer query/promotion overlap")
     p.add_argument("--deepgemm-scale-order", action="store_true",
                    help="Load v10 scales before WGMMA, following the DeepGEMM mainloop")
+    p.add_argument("--v10-block-m", type=int, choices=(128, 256),
+                   help="Use the v10-only one/two-wave GEMM diagnostic")
+    p.add_argument("--v10-stages", type=int, choices=(3, 4), default=4)
     args = p.parse_args()
     if args.early_barrier_query and args.target != "ffn_ablation":
         p.error("--early-barrier-query requires --target ffn_ablation")
     if args.deepgemm_scale_order and args.target != "ffn_ablation":
         p.error("--deepgemm-scale-order requires --target ffn_ablation")
+    if args.v10_block_m and (args.target != "ffn_ablation" or args.deepgemm_scale_order):
+        p.error("--v10-block-m requires ffn_ablation and uses the Q4 SASS interleave experiment")
     build = ROOT / "artifacts/ffn-h200/builds" / args.name
     build.mkdir(parents=True, exist_ok=False)
-    for src in (HERE / (args.target + ".cu"), *HERE.glob("*.h")):
+    for src in (HERE / (args.target + ".cu"), *HERE.glob("*.h"), *HERE.glob("*.cuh")):
         shutil.copy2(src, build)
     library = "libffn.so" if args.target == "ffn_ablation" else "lib" + args.target + ".so"
     command = [
@@ -55,6 +60,8 @@ def main():
         command.insert(1, "-DFFN_EARLY_BARRIER_QUERY=1")
     if args.deepgemm_scale_order:
         command.insert(1, "-DFFN_DEEPGEMM_SCALE_ORDER=1")
+    if args.v10_block_m:
+        command[1:1] = [f"-DFFN_V10_BLOCK_M={args.v10_block_m}", f"-DFFN_V10_STAGES={args.v10_stages}"]
     start = time.monotonic()
     result = subprocess.run(
         command,

@@ -189,6 +189,31 @@ using namespace cute;""")
     s = s.replace(anchor, "        if constexpr (deepgemm_scale_order) {\n"
         "          // Products were calculated between the first two WGMMA calls.\n"
         "        } else if constexpr (Variant == 16) {\n          sf0 = a.limit;")
+    # Opt-in v10 M-wave experiment; existing variants keep their compiled path.
+    s = replace_once(s, "#include <cstdint>", "#include <cstdint>\n#include <type_traits>\n"
+        "#ifndef FFN_V10_BLOCK_M\n#define FFN_V10_BLOCK_M 0\n#endif\n"
+        "#ifndef FFN_V10_STAGES\n#define FFN_V10_STAGES 4\n#endif")
+    s = replace_once(s, "  static constexpr int kStages = Stages;",
+        "  static constexpr int kStages = Stages, kBlockM = 128;")
+    s = replace_once(s, "  using Mma =", "  using LayoutW = LayoutX;\n  using Mma =")
+    s = replace_once(s, "template <class Layout>\nauto make_load",
+        '#include "ffn_v10_waves.cuh"\n\ntemplate <class Layout>\nauto make_load')
+    s = replace_once(s, "  using C = Config<>;", """  using C = std::conditional_t<Variant == 10 && FFN_V10_BLOCK_M != 0,
+      V10WaveConfig<(FFN_V10_BLOCK_M ? FFN_V10_BLOCK_M : 128), FFN_V10_STAGES>, Config<>>;""")
+    s = replace_once(s, """  auto tx = make_load(a.x, a.m, a.d, layout), tg = make_load(a.wg, a.n, a.d, layout),
+       tu = make_load(a.wu, a.n, a.d, layout);
+  auto kernel = fused_ffn<Variant, C::kStages, Packed, decltype(tx), decltype(tg)>;""", """  auto weight_layout = typename C::LayoutW{}(_, _, 0);
+  auto tx = make_load(a.x, a.m, a.d, layout);
+  auto tg = make_load(a.wg, a.n, a.d, weight_layout);
+  auto tu = make_load(a.wu, a.n, a.d, weight_layout);
+  auto kernel = [&] {
+    if constexpr (Variant == 10 && FFN_V10_BLOCK_M != 0)
+      return fused_ffn_v10_waves<C::kBlockM, C::kStages, decltype(tx), decltype(tg)>;
+    else return fused_ffn<Variant, C::kStages, Packed, decltype(tx), decltype(tg)>;
+  }();""")
+    s = replace_once(s, "cuuint32_t box[2] = {128, 1}", "cuuint32_t box[2] = {C::kBlockM, 1}")
+    s = replace_once(s, "int tasks = ((a.m + 127) / 128) * (a.n / 128), blocks = tasks;",
+        "int tasks = ((a.m + C::kBlockM - 1) / C::kBlockM) * (a.n / 128), blocks = tasks;")
     DEST.write_text(s)
     print(DEST)
 

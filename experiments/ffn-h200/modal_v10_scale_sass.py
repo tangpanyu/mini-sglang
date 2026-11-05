@@ -15,7 +15,8 @@ BUILD = os.environ.get("FFN_SASS_COMPARE_BUILD", "ffn-v10-sass-scale-interleave-
 STAGE_DEPTH = BUILD == "ffn-v10-sass-stage3-vs-stage5-v1"
 EARLY_QUERY = BUILD == "ffn-v10-stage5-early-query-compare-v1"
 DEEPGEMM_ORDER = BUILD == "ffn-v10-stage5-deepgemm-order-compare-v1"
-COMPARISON = STAGE_DEPTH or EARLY_QUERY or DEEPGEMM_ORDER
+M_WAVES = BUILD in ("ffn-v10-m128-vs-m256-waves-compare-v1", "ffn-v10-m128-vs-m256-waves-compare-v2")
+COMPARISON = STAGE_DEPTH or EARLY_QUERY or DEEPGEMM_ORDER or M_WAVES
 assert COMPARISON or BUILD == "ffn-v10-sass-scale-interleave-v1"
 BUILD_DIR = base.ART/"builds"/BUILD
 MANIFEST = "comparison.json" if COMPARISON else "patch.json"
@@ -33,7 +34,7 @@ if modal.is_local():
                              ("stage5", "ffn-component-ablation-stage5-v1")):
             image = image.add_local_dir(BUILD_DIR/label, str(base.ART/"builds"/build),
                                         ignore=["*.json"])
-    if EARLY_QUERY or DEEPGEMM_ORDER:
+    if EARLY_QUERY or DEEPGEMM_ORDER or M_WAVES:
         for source in manifest["source_mounts"]:
             image = image.add_local_dir(BUILD_DIR/source["directory"], source["compile_path"],
                                         ignore=["*.json"])
@@ -43,11 +44,12 @@ if modal.is_local():
                    retries=0, max_containers=1, scaledown_window=2,
                    volumes={"/cache": base.cache})
 def run_v10_scale_sass_gpu(label, profile_only=False, stage_depth=False, early_query=False,
-                         deepgemm_order=False):
+                         deepgemm_order=False, m_waves=False):
     started = time.monotonic()
     out = Path("/cache/v10-scale-sass")/label
     out.mkdir(parents=True, exist_ok=False)
-    driver = ["python", "-u", "/experiment/bench_v10_scale_sass.py", "--out", str(out)]
+    script = "bench_v10_m_waves.py" if m_waves else "bench_v10_scale_sass.py"
+    driver = ["python", "-u", "/experiment/" + script, "--out", str(out)]
     if stage_depth:
         driver += ["--baseline-label", "stage3", "--candidate-label", "stage5"]
     if early_query:
@@ -60,13 +62,16 @@ def run_v10_scale_sass_gpu(label, profile_only=False, stage_depth=False, early_q
         comparison = "stage5-interleaved-vs-early-query"
     if deepgemm_order:
         comparison = "stage5-early-query-vs-deepgemm-order"
-    profile_name = f"ffn-v10-{comparison}-m2048-d4096-i12288-full-01"
+    if m_waves:
+        comparison = "m128-s5-vs-m128-m256-s4-waves"
+    sequence = label.rsplit("-", 1)[-1] if m_waves else "01"
+    profile_name = f"ffn-v10-{comparison}-m2048-d4096-i12288-full-{sequence}"
     commands = [
         ("memcheck", [base.SANITIZER, "--tool", "memcheck", "--error-exitcode", "97"] + driver + ["sanity"]),
         ("bench", driver + ["bench"]),
         ("ncu", ["/usr/local/cuda/bin/ncu", "--set", "full", "--clock-control", "none",
-                 "--profile-from-start", "off", "--kernel-name", "regex:fused_ffn", "--launch-count", "4",
-                 "--import-source", "yes", "--source-folders", "/sass-build,/sass-build/stage3,/sass-build/stage5,/sass-build/earlyquery,/sass-build/dgorder",
+                 "--profile-from-start", "off", "--kernel-name", "regex:fused_ffn", "--launch-count", "6" if m_waves else "4",
+                 "--import-source", "yes", "--source-folders", "/sass-build,/sass-build/stage3,/sass-build/stage5,/sass-build/earlyquery,/sass-build/dgorder,/sass-build/m128s5,/sass-build/m128s4,/sass-build/m256s4",
                  "--force-overwrite", "-o", str(out/profile_name)] + driver + ["profile"]),
     ]
     if profile_only:
@@ -108,20 +113,24 @@ def v10_scale_sass_main(label: str, profile_only: bool = False, volume_http_prox
     out.mkdir(exist_ok=False)
     for name in ("patch_v10_scale_sass.py", "bench_v10_scale_sass.py", "modal_v10_scale_sass.py", "bench.py"):
         shutil.copy2(base.HERE/name, out/name)
+    if M_WAVES:
+        for name in ("bench_v10_m_waves.py", "prepare_v10_m_waves.py", "ffn_v10_waves.cuh"):
+            shutil.copy2(base.HERE/name, out/name)
     shutil.copy2(BUILD_DIR/MANIFEST, out/MANIFEST)
     ledger_path = base.ART/"budget-ledger.json"
     ledger = json.loads(ledger_path.read_text())
     held = sum(c.get("settled_held_usd", c.get("held_usd", c["reserved_usd"])) for c in ledger["calls"])
     assert held + .40 <= ledger["ceiling_usd"] <= 28
     row = {"label": label, "app_id": base.app.app_id,
-           "mode": ("deepgemm-order-paired-bench-full-ncu" if DEEPGEMM_ORDER else
+           "mode": ("m-waves-three-way-bench-full-ncu" if M_WAVES else
+                    "deepgemm-order-paired-bench-full-ncu" if DEEPGEMM_ORDER else
                     "early-query-paired-bench-full-ncu" if EARLY_QUERY else
                     "stage-depth-paired-bench-full-ncu" if STAGE_DEPTH else "sass-paired-bench-full-ncu"),
            "build": BUILD, "reserved_usd": .40, "timeout_seconds": 240}
     ledger["calls"].append(row)
     ledger["all_apps_stopped"] = False
     ledger_path.write_text(json.dumps(ledger, indent=2)+"\n")
-    call = run_v10_scale_sass_gpu.spawn(label, profile_only, STAGE_DEPTH, EARLY_QUERY, DEEPGEMM_ORDER)
+    call = run_v10_scale_sass_gpu.spawn(label, profile_only, STAGE_DEPTH, EARLY_QUERY, DEEPGEMM_ORDER, M_WAVES)
     (out/"call.json").write_text(json.dumps({"call_id": call.object_id, "app_id": base.app.app_id}, indent=2)+"\n")
     result = call.get(timeout=270)
     (out/"remote-result.json").write_text(json.dumps(result, indent=2)+"\n")
