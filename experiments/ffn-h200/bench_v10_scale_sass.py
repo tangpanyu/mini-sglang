@@ -14,6 +14,7 @@ BUILD = Path(os.environ.get("FFN_SASS_BUILD", "/sass-build"))
 
 
 def validate(engines, shape, seed, changed_scales=False):
+    baseline, candidate = engines
     tensors, _, _ = inputs(*shape, seed=seed)
     m, _, n = shape
     q = torch.full((m, n), 0x55, device="cuda", dtype=torch.uint8).view(torch.float8_e4m3fn)
@@ -25,27 +26,27 @@ def validate(engines, shape, seed, changed_scales=False):
             engine.fused(tensors, q, scale, 10, debug[name])
         torch.cuda.synchronize()
         for i in (0, 1):
-            assert torch.isfinite(debug["original"][i]).all()
-            assert torch.equal(debug["original"][i], debug["interleaved"][i]), (shape, seed, i)
+            assert torch.isfinite(debug[baseline][i]).all()
+            assert torch.equal(debug[baseline][i], debug[candidate][i]), (shape, seed, i)
         assert all((d[2] == -1234).all() for d in debug.values())
         assert (q.view(torch.uint8) == 0x55).all() and (scale == -1234).all()
     compare()
     result = {"shape": shape, "seed": seed, "gate_up_bf16_bitwise": True}
     if shape[0] < 300 and shape[1] <= 512:
         expected = reference(tensors)
-        result["independent_reference"] = [metrics(debug["interleaved"][i], expected[i]) for i in (0, 1)]
+        result["independent_reference"] = [metrics(debug[candidate][i], expected[i]) for i in (0, 1)]
         assert all(r["finite"] and r["nrmse"] < .004 for r in result["independent_reference"])
     if changed_scales:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            engines["interleaved"].fused(tensors, q, scale, 10, debug["interleaved"])
+            engines[candidate].fused(tensors, q, scale, 10, debug[candidate])
         for s in tensors[3:]:
             saved = s.clone()
             s.mul_(1.125)
             graph.replay()
-            engines["original"].fused(tensors, q, scale, 10, debug["original"])
+            engines[baseline].fused(tensors, q, scale, 10, debug[baseline])
             torch.cuda.synchronize()
-            assert all(torch.equal(debug["original"][i], debug["interleaved"][i]) for i in (0, 1))
+            assert all(torch.equal(debug[baseline][i], debug[candidate][i]) for i in (0, 1))
             s.copy_(saved)
         result["graph_replay_changed_each_scale"] = True
     print("CHECK", result, flush=True)
@@ -56,9 +57,13 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--mode", choices=("bench", "sanity", "profile"), required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--baseline-label", default="original")
+    p.add_argument("--candidate-label", default="interleaved")
     args = p.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
-    engines = {name: Kernels(str(BUILD/f"libffn_{name}.so")) for name in ("original", "interleaved")}
+    labels = (args.baseline_label, args.candidate_label)
+    assert labels[0] != labels[1]
+    engines = {name: Kernels(str(BUILD/f"libffn_{name}.so")) for name in labels}
     result = {"mode": args.mode, "device": str(torch.cuda.get_device_properties()),
               "sha256": {name: hashlib.sha256((BUILD/f"libffn_{name}.so").read_bytes()).hexdigest()
                          for name in engines},
@@ -90,7 +95,7 @@ def main():
             for _ in range(3):
                 e.fused(tensors, q, scale, 10)
         torch.cuda.synchronize()
-        result["action_order"] = ["original", "interleaved", "interleaved", "original"]
+        result["action_order"] = [labels[0], labels[1], labels[1], labels[0]]
         torch.cuda.profiler.start()
         try:
             for i, name in enumerate(result["action_order"]):

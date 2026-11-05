@@ -1,6 +1,6 @@
 """Patch the measured v10 ELF in place: LDS -> QGMMA4 -> FMUL -> FMUL.
 
-This is intentionally tied to one verified binary. No assembler, recompilation,
+This is intentionally tied to two verified stage-3/stage-5 builds. No assembler, recompilation,
 register renaming, or control-code modification is used. The complete 16-byte
 instructions (including dependency controls) move together. All other bytes,
 including ELF metadata and branch targets, remain identical.
@@ -16,8 +16,10 @@ import subprocess
 from pathlib import Path
 
 
-SOURCE_SHA = "edbba8f57c55ee0ea19eec82c34785775851d601e17d6f2f7b9e9a47da742120"
-PREFIX = ".text._Z9fused_ffnILi10ELi3ELb1"
+SOURCE_SHAS = {
+    3: "edbba8f57c55ee0ea19eec82c34785775851d601e17d6f2f7b9e9a47da742120",
+    5: "b6066c2546db52254283f7b7e8225a35c587584314d04a25b8f813c1e774ff0e",
+}
 EXPECTED = {
     0x10a0: (0x0000005d045d7220, 0x041fe20000400000),
     0x10b0: (0x0000008704877220, 0x002fe20000400000),
@@ -46,9 +48,14 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--source", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--stages", type=int, choices=(3, 5), default=3)
     args = p.parse_args()
     raw = args.source.read_bytes()
-    assert sha(raw) == SOURCE_SHA, "Refuse to patch a different build"
+    assert sha(raw) == SOURCE_SHAS[args.stages], "Refuse to patch a different build"
+    prefix = f".text._Z9fused_ffnILi10ELi{args.stages}ELb1"
+    # The verified stage-5 build has the same six instruction encodings at +0x40.
+    offset = 0x40 if args.stages == 5 else 0
+    expected = {pc + offset: words for pc, words in EXPECTED.items()}
     args.out.mkdir(parents=True, exist_ok=True)
     destination = args.out / "libffn_interleaved.so"
     assert not destination.exists(), "Use a new output directory"
@@ -57,17 +64,17 @@ def main():
         if not m.start():
             continue
         for name, s in elf_sections(raw, m.start()):
-            if name.startswith(PREFIX):
+            if name.startswith(prefix):
                 matches.append((m.start(), name, s))
     assert len(matches) == 1
     base, section_name, section = matches[0]
     code_start, code_size = base + section[4], section[5]
-    for pc, expected in EXPECTED.items():
-        assert struct.unpack_from("<QQ", raw, code_start+pc) == expected, hex(pc)
+    for pc, words in expected.items():
+        assert struct.unpack_from("<QQ", raw, code_start+pc) == words, hex(pc)
 
     patched = bytearray(raw)
     mapping = []
-    for start in (0x10a0, 0x2b70):
+    for start in (0x10a0 + offset, 0x2b70 + offset):
         # FMULs retain their LDS wait masks and remain adjacent (same reuse hint).
         # QGMMA's descriptors are already prepared; its outputs R24..R87 are
         # disjoint from scale operands R4/R93/R135 or R16/R133/R135.
@@ -77,7 +84,7 @@ def main():
             mapping.append({"from_pc": hex(old_pc), "to_pc": hex(new_pc),
                             "encoding": raw[code_start+old_pc:code_start+old_pc+16].hex()})
     changed = [i for i, (a, b) in enumerate(zip(raw, patched)) if a != b]
-    allowed = {code_start+pc+i for pc in EXPECTED for i in range(16)}
+    allowed = {code_start+pc+i for pc in expected for i in range(16)}
     assert changed and set(changed) <= allowed and len(raw) == len(patched)
     old_code, new_code = raw[code_start:code_start+code_size], patched[code_start:code_start+code_size]
     assert collections.Counter(old_code[i:i+16] for i in range(0, code_size, 16)) == \
@@ -104,10 +111,10 @@ def main():
         origin = next((int(r["from_pc"], 16) for r in mapping if int(r["to_pc"], 16) == pc), pc)
         assert after[pc] == before[origin], hex(pc)
         for target in re.findall(r"(?:BRA|BSSY\s+B\d+,)\s+(0x[0-9a-f]+)", before[pc]):
-            assert int(target, 16) not in EXPECTED, "Incoming branch into changed region"
+            assert int(target, 16) not in expected, "Incoming branch into changed region"
     for row in mapping:
         row["sass"] = before[int(row["from_pc"], 16)]
-    manifest = {"source": str(args.source.resolve()), "source_sha256": sha(raw),
+    manifest = {"source": str(args.source.resolve()), "source_sha256": sha(raw), "stages": args.stages,
                 "result_sha256": sha(patched), "function": function,
                 "embedded_elf_offset": base, "code_file_offset": code_start,
                 "code_size": code_size, "changed_bytes": len(changed), "instructions": mapping,

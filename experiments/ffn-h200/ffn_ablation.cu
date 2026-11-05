@@ -11,8 +11,9 @@
 using namespace cute;
 using Fp8 = cutlass::float_e4m3_t;
 
-template <int Stages = 3>
+template <int Stages = 5>
 struct Config {
+  static constexpr int kStages = Stages;
   using LayoutX =
       decltype(tile_to_shape(GMMA::Layout_K_SW128_Atom<Fp8>{}, Shape<_128, _128, Int<Stages>>{}));
   using Mma =
@@ -462,7 +463,7 @@ int launch(const FfnArgs& a, cudaStream_t stream) {
   auto layout = typename C::LayoutX{}(_, _, 0);
   auto tx = make_load(a.x, a.m, a.d, layout), tg = make_load(a.wg, a.n, a.d, layout),
        tu = make_load(a.wu, a.n, a.d, layout);
-  auto kernel = fused_ffn<Variant, 3, Packed, decltype(tx), decltype(tg)>;
+  auto kernel = fused_ffn<Variant, C::kStages, Packed, decltype(tx), decltype(tg)>;
   auto err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                   sizeof(typename C::Storage));
   if (err != cudaSuccess) return err;

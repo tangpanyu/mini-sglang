@@ -1,6 +1,7 @@
 """One bounded, serial H200 SASS comparison; reports persist before download."""
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -10,31 +11,46 @@ from pathlib import Path
 import modal
 import modal_run as base
 
-BUILD = "ffn-v10-sass-scale-interleave-v1"
+BUILD = os.environ.get("FFN_SASS_COMPARE_BUILD", "ffn-v10-sass-scale-interleave-v1")
+STAGE_DEPTH = BUILD == "ffn-v10-sass-stage3-vs-stage5-v1"
+assert STAGE_DEPTH or BUILD == "ffn-v10-sass-scale-interleave-v1"
 BUILD_DIR = base.ART/"builds"/BUILD
+MANIFEST = "comparison.json" if STAGE_DEPTH else "patch.json"
 image = base.image
 if modal.is_local():
-    manifest = json.loads((BUILD_DIR/"patch.json").read_text())
-    for name, key in (("original", "source_sha256"), ("interleaved", "result_sha256")):
-        assert hashlib.sha256((BUILD_DIR/f"libffn_{name}.so").read_bytes()).hexdigest() == manifest[key]
+    manifest = json.loads((BUILD_DIR/MANIFEST).read_text())
+    hashes = (manifest["sha256"] if STAGE_DEPTH else
+              {"original": manifest["source_sha256"], "interleaved": manifest["result_sha256"]})
+    for name, digest in hashes.items():
+        assert hashlib.sha256((BUILD_DIR/f"libffn_{name}.so").read_bytes()).hexdigest() == digest
     image = image.add_local_dir(BUILD_DIR, "/sass-build", ignore=["extracted", "*.sass", "*.txt"])
+    if STAGE_DEPTH:
+        # Preserve each compilation path so NCU cannot confuse same-named sources.
+        for label, build in (("stage3", "ffn-component-ablation-v2"),
+                             ("stage5", "ffn-component-ablation-stage5-v1")):
+            image = image.add_local_dir(BUILD_DIR/label, str(base.ART/"builds"/build),
+                                        ignore=["*.json"])
 
 
 @base.app.function(image=image, gpu="H200", cpu=2, memory=8192, timeout=240,
                    retries=0, max_containers=1, scaledown_window=2,
                    volumes={"/cache": base.cache})
-def run_v10_scale_sass_gpu(label, profile_only=False):
+def run_v10_scale_sass_gpu(label, profile_only=False, stage_depth=False):
     started = time.monotonic()
     out = Path("/cache/v10-scale-sass")/label
     out.mkdir(parents=True, exist_ok=False)
-    driver = ["python", "-u", "/experiment/bench_v10_scale_sass.py", "--out", str(out), "--mode"]
-    profile_name = "ffn-v10-sass-original-vs-interleaved-m2048-d4096-i12288-full-01"
+    driver = ["python", "-u", "/experiment/bench_v10_scale_sass.py", "--out", str(out)]
+    if stage_depth:
+        driver += ["--baseline-label", "stage3", "--candidate-label", "stage5"]
+    driver += ["--mode"]
+    comparison = "interleaved-stage3-vs-stage5" if stage_depth else "sass-original-vs-interleaved"
+    profile_name = f"ffn-v10-{comparison}-m2048-d4096-i12288-full-01"
     commands = [
         ("memcheck", [base.SANITIZER, "--tool", "memcheck", "--error-exitcode", "97"] + driver + ["sanity"]),
         ("bench", driver + ["bench"]),
         ("ncu", ["/usr/local/cuda/bin/ncu", "--set", "full", "--clock-control", "none",
                  "--profile-from-start", "off", "--kernel-name", "regex:fused_ffn", "--launch-count", "4",
-                 "--import-source", "yes", "--source-folders", "/sass-build",
+                 "--import-source", "yes", "--source-folders", "/sass-build,/sass-build/stage3,/sass-build/stage5",
                  "--force-overwrite", "-o", str(out/profile_name)] + driver + ["profile"]),
     ]
     if profile_only:
@@ -76,17 +92,18 @@ def v10_scale_sass_main(label: str, profile_only: bool = False, volume_http_prox
     out.mkdir(exist_ok=False)
     for name in ("patch_v10_scale_sass.py", "bench_v10_scale_sass.py", "modal_v10_scale_sass.py", "bench.py"):
         shutil.copy2(base.HERE/name, out/name)
-    shutil.copy2(BUILD_DIR/"patch.json", out/"patch.json")
+    shutil.copy2(BUILD_DIR/MANIFEST, out/MANIFEST)
     ledger_path = base.ART/"budget-ledger.json"
     ledger = json.loads(ledger_path.read_text())
     held = sum(c.get("settled_held_usd", c.get("held_usd", c["reserved_usd"])) for c in ledger["calls"])
     assert held + .40 <= ledger["ceiling_usd"] <= 28
-    row = {"label": label, "app_id": base.app.app_id, "mode": "sass-paired-bench-full-ncu",
+    row = {"label": label, "app_id": base.app.app_id,
+           "mode": "stage-depth-paired-bench-full-ncu" if STAGE_DEPTH else "sass-paired-bench-full-ncu",
            "build": BUILD, "reserved_usd": .40, "timeout_seconds": 240}
     ledger["calls"].append(row)
     ledger["all_apps_stopped"] = False
     ledger_path.write_text(json.dumps(ledger, indent=2)+"\n")
-    call = run_v10_scale_sass_gpu.spawn(label, profile_only)
+    call = run_v10_scale_sass_gpu.spawn(label, profile_only, STAGE_DEPTH)
     (out/"call.json").write_text(json.dumps({"call_id": call.object_id, "app_id": base.app.app_id}, indent=2)+"\n")
     result = call.get(timeout=270)
     (out/"remote-result.json").write_text(json.dumps(result, indent=2)+"\n")

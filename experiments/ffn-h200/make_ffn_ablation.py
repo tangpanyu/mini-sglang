@@ -22,6 +22,10 @@ def main():
     s = SOURCE.read_text()
     assert hashlib.sha256(s.encode()).hexdigest() == "94ee1e5808914394e33890adc6ffc47cdf011e2f3d246c44a6ef70e526689c0e"
     s = "// Generated diagnostic kernel; see make_ffn_ablation.py.\n" + s
+    s = replace_once(s, "template <int Stages = 3>\nstruct Config {",
+        "template <int Stages = 5>\nstruct Config {\n  static constexpr int kStages = Stages;")
+    s = replace_once(s, "fused_ffn<Variant, 3, Packed, decltype(tx), decltype(tg)>",
+        "fused_ffn<Variant, C::kStages, Packed, decltype(tx), decltype(tg)>")
     s = replace_once(s,
         "template <int R, bool Packed, bool GuardStore, bool KeepQuant, class Tensor, class Coord>",
         "template <int R, bool Packed, bool GuardStore, bool KeepQuant, bool OmitStore, class Tensor, class Coord>")
