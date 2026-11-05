@@ -14,13 +14,15 @@ import modal_run as base
 BUILD = os.environ.get("FFN_SASS_COMPARE_BUILD", "ffn-v10-sass-scale-interleave-v1")
 STAGE_DEPTH = BUILD == "ffn-v10-sass-stage3-vs-stage5-v1"
 EARLY_QUERY = BUILD == "ffn-v10-stage5-early-query-compare-v1"
-assert STAGE_DEPTH or EARLY_QUERY or BUILD == "ffn-v10-sass-scale-interleave-v1"
+DEEPGEMM_ORDER = BUILD == "ffn-v10-stage5-deepgemm-order-compare-v1"
+COMPARISON = STAGE_DEPTH or EARLY_QUERY or DEEPGEMM_ORDER
+assert COMPARISON or BUILD == "ffn-v10-sass-scale-interleave-v1"
 BUILD_DIR = base.ART/"builds"/BUILD
-MANIFEST = "comparison.json" if STAGE_DEPTH or EARLY_QUERY else "patch.json"
+MANIFEST = "comparison.json" if COMPARISON else "patch.json"
 image = base.image
 if modal.is_local():
     manifest = json.loads((BUILD_DIR/MANIFEST).read_text())
-    hashes = (manifest["sha256"] if STAGE_DEPTH or EARLY_QUERY else
+    hashes = (manifest["sha256"] if COMPARISON else
               {"original": manifest["source_sha256"], "interleaved": manifest["result_sha256"]})
     for name, digest in hashes.items():
         assert hashlib.sha256((BUILD_DIR/f"libffn_{name}.so").read_bytes()).hexdigest() == digest
@@ -31,7 +33,7 @@ if modal.is_local():
                              ("stage5", "ffn-component-ablation-stage5-v1")):
             image = image.add_local_dir(BUILD_DIR/label, str(base.ART/"builds"/build),
                                         ignore=["*.json"])
-    if EARLY_QUERY:
+    if EARLY_QUERY or DEEPGEMM_ORDER:
         for source in manifest["source_mounts"]:
             image = image.add_local_dir(BUILD_DIR/source["directory"], source["compile_path"],
                                         ignore=["*.json"])
@@ -40,7 +42,8 @@ if modal.is_local():
 @base.app.function(image=image, gpu="H200", cpu=2, memory=8192, timeout=240,
                    retries=0, max_containers=1, scaledown_window=2,
                    volumes={"/cache": base.cache})
-def run_v10_scale_sass_gpu(label, profile_only=False, stage_depth=False, early_query=False):
+def run_v10_scale_sass_gpu(label, profile_only=False, stage_depth=False, early_query=False,
+                         deepgemm_order=False):
     started = time.monotonic()
     out = Path("/cache/v10-scale-sass")/label
     out.mkdir(parents=True, exist_ok=False)
@@ -49,17 +52,21 @@ def run_v10_scale_sass_gpu(label, profile_only=False, stage_depth=False, early_q
         driver += ["--baseline-label", "stage3", "--candidate-label", "stage5"]
     if early_query:
         driver += ["--baseline-label", "stage5", "--candidate-label", "earlyquery"]
+    if deepgemm_order:
+        driver += ["--baseline-label", "earlyquery", "--candidate-label", "dgorder"]
     driver += ["--mode"]
     comparison = "interleaved-stage3-vs-stage5" if stage_depth else "sass-original-vs-interleaved"
     if early_query:
         comparison = "stage5-interleaved-vs-early-query"
+    if deepgemm_order:
+        comparison = "stage5-early-query-vs-deepgemm-order"
     profile_name = f"ffn-v10-{comparison}-m2048-d4096-i12288-full-01"
     commands = [
         ("memcheck", [base.SANITIZER, "--tool", "memcheck", "--error-exitcode", "97"] + driver + ["sanity"]),
         ("bench", driver + ["bench"]),
         ("ncu", ["/usr/local/cuda/bin/ncu", "--set", "full", "--clock-control", "none",
                  "--profile-from-start", "off", "--kernel-name", "regex:fused_ffn", "--launch-count", "4",
-                 "--import-source", "yes", "--source-folders", "/sass-build,/sass-build/stage3,/sass-build/stage5,/sass-build/earlyquery",
+                 "--import-source", "yes", "--source-folders", "/sass-build,/sass-build/stage3,/sass-build/stage5,/sass-build/earlyquery,/sass-build/dgorder",
                  "--force-overwrite", "-o", str(out/profile_name)] + driver + ["profile"]),
     ]
     if profile_only:
@@ -107,13 +114,14 @@ def v10_scale_sass_main(label: str, profile_only: bool = False, volume_http_prox
     held = sum(c.get("settled_held_usd", c.get("held_usd", c["reserved_usd"])) for c in ledger["calls"])
     assert held + .40 <= ledger["ceiling_usd"] <= 28
     row = {"label": label, "app_id": base.app.app_id,
-           "mode": ("early-query-paired-bench-full-ncu" if EARLY_QUERY else
+           "mode": ("deepgemm-order-paired-bench-full-ncu" if DEEPGEMM_ORDER else
+                    "early-query-paired-bench-full-ncu" if EARLY_QUERY else
                     "stage-depth-paired-bench-full-ncu" if STAGE_DEPTH else "sass-paired-bench-full-ncu"),
            "build": BUILD, "reserved_usd": .40, "timeout_seconds": 240}
     ledger["calls"].append(row)
     ledger["all_apps_stopped"] = False
     ledger_path.write_text(json.dumps(ledger, indent=2)+"\n")
-    call = run_v10_scale_sass_gpu.spawn(label, profile_only, STAGE_DEPTH, EARLY_QUERY)
+    call = run_v10_scale_sass_gpu.spawn(label, profile_only, STAGE_DEPTH, EARLY_QUERY, DEEPGEMM_ORDER)
     (out/"call.json").write_text(json.dumps({"call_id": call.object_id, "app_id": base.app.app_id}, indent=2)+"\n")
     result = call.get(timeout=270)
     (out/"remote-result.json").write_text(json.dumps(result, indent=2)+"\n")

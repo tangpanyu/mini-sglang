@@ -20,9 +20,13 @@ def main():
     p.add_argument("--target", choices=["ffn", "ffn_ablation", "cutlass_baseline"], default="ffn")
     p.add_argument("--early-barrier-query", action="store_true",
                    help="Enable the diagnostic v10 consumer query/promotion overlap")
+    p.add_argument("--deepgemm-scale-order", action="store_true",
+                   help="Load v10 scales before WGMMA, following the DeepGEMM mainloop")
     args = p.parse_args()
     if args.early_barrier_query and args.target != "ffn_ablation":
         p.error("--early-barrier-query requires --target ffn_ablation")
+    if args.deepgemm_scale_order and args.target != "ffn_ablation":
+        p.error("--deepgemm-scale-order requires --target ffn_ablation")
     build = ROOT / "artifacts/ffn-h200/builds" / args.name
     build.mkdir(parents=True, exist_ok=False)
     for src in (HERE / (args.target + ".cu"), *HERE.glob("*.h")):
@@ -49,6 +53,8 @@ def main():
     ]
     if args.early_barrier_query:
         command.insert(1, "-DFFN_EARLY_BARRIER_QUERY=1")
+    if args.deepgemm_scale_order:
+        command.insert(1, "-DFFN_DEEPGEMM_SCALE_ORDER=1")
     start = time.monotonic()
     result = subprocess.run(
         command,

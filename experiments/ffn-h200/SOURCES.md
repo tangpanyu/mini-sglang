@@ -1,5 +1,7 @@
 # 来源与对照口径
 
+`ffn_ablation.cu` 的 `FFN_DEEPGEMM_SCALE_ORDER` 诊断开关参考 DeepGEMM `5081f85` 的 `sm90_fp8_gemm_1d2d.cuh`：先读权重 scale，等待 full barrier 后读输入 scale，再提交四条 WGMMA。`load_scale_shared` 沿用其 `ld.shared.f32` 内联 PTX 写法。上游 MIT 许可证保存在 `licenses/DeepGEMM.txt`；该选项只作用于 v10，最终指令位置以各构建 SASS 为准。
+
 `build_wgmma_scale_probe.py` 在构建目录中给固定版本 DeepGEMM `5081f85` 的 `sm90_fp8_gemm_1d2d.cuh` 添加分段时钟和启动相位对照；保留源文件与补丁哈希，不修改原 checkout 或已安装库。`wgmma_scale_probe.cu` 独立实例化相同配置。上游 MIT 许可证见 `licenses/DeepGEMM.txt`。
 
 `build_deepgemm_r2s_probe.py` 与 `deepgemm_r2s_probe.cu` 沿用上述固定来源及启动配置，只给任务边界、最终 BF16 转换、STSM、同步和输出 TMA 提交加时钟。固定输入为 M=2048、N=24576、K=4096，tile 为 256×128×128；每 CTA 最多 12 个任务、8 个计算 warp，时钟最后统一导出。`bench_deepgemm_r2s_probe.py` 检查数值并采集 Graph/NCU，`summarize_deepgemm_r2s_probe.py` 按同一 CTA 的最早起点和最晚终点统计，不能将 8 个 warp 的时间相加。模式 0 的指令及机器码已与 `wgmma-scale-probe-v4` 模式 0 核对一致；模式 1 是有扰动的分段诊断。此实验不修改正式 FFN。

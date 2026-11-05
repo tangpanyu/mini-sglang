@@ -31,11 +31,24 @@ def main():
 #ifndef FFN_EARLY_BARRIER_QUERY
 #define FFN_EARLY_BARRIER_QUERY 0
 #endif
+#ifndef FFN_DEEPGEMM_SCALE_ORDER
+#define FFN_DEEPGEMM_SCALE_ORDER 0
+#endif
+// DeepGEMM 5081f85: read B scales before the full wait and A scales before
+// WGMMA. Keep the loads explicit; ptxas still determines machine scheduling.
+// Schedule reference and upstream MIT license: SOURCES.md.
+__device__ __forceinline__ float load_scale_shared(const float* ptr) {
+  float value;
+  asm volatile("ld.shared.f32 %0, [%1];"
+               : "=f"(value) : "l"(__cvta_generic_to_shared(ptr)));
+  return value;
+}
 using namespace cute;""")
     # Scope this experiment to v10; all other diagnostic variants keep their wait.
     s = replace_once(s, "  using Pipeline = typename C::Pipeline;",
         "  using Pipeline = typename C::Pipeline;\n"
-        "  constexpr bool early_query = FFN_EARLY_BARRIER_QUERY && Variant == 10;")
+        "  constexpr bool early_query = FFN_EARLY_BARRIER_QUERY && Variant == 10;\n"
+        "  constexpr bool deepgemm_scale_order = FFN_DEEPGEMM_SCALE_ORDER && Variant == 10;")
     s = replace_once(s, "    typename Pipeline::PipelineState state;",
         "    typename Pipeline::PipelineState state;\n"
         "    cutlass::ConsumerToken next_full{cutlass::BarrierStatus::WaitAgain};")
@@ -133,6 +146,49 @@ using namespace cute;""")
     case 17: return launch<17, true>(*a, stream); // quant + checksum + output
     case 18: return launch<18, true>(*a, stream); // same quant + checksum, no output
     default:""")
+    # Match DeepGEMM's source load/wait boundaries in both independent GEMMs.
+    # Weight scales are stable after load_weight_scales' consumer barrier;
+    # activation scales may only be read after the TMA full wait has completed.
+    for kind, refill in (("g", "if (k % 256 == 0)"),
+                         ("u", "if (nk > 256 && k % 256 == 0)")):
+        anchor = f"        {refill} load_weight_scales(sm, tn, k, nk, a);"
+        s = replace_once(s, anchor, anchor + "\n"
+            "        float early_ws, early_x0, early_x1;\n"
+            "        if constexpr (deepgemm_scale_order)\n"
+            f"          early_ws = load_scale_shared(&sm.scale_{kind}[k % 256]);")
+    anchor = "        int s = state.index();\n        mma.accumulate_ = GMMA::ScaleOut::Zero;"
+    assert s.count(anchor) == 2
+    s = s.replace(anchor, """        int s = state.index();
+        if constexpr (deepgemm_scale_order) {
+          early_x0 = load_scale_shared(&sm.scale_x[s][get<0>(coord(0))]);
+          early_x1 = load_scale_shared(&sm.scale_x[s][get<0>(coord(2))]);
+        }
+        mma.accumulate_ = GMMA::ScaleOut::Zero;""")
+    # State the observed DeepGEMM machine order explicitly: use the scales
+    # after the first WGMMA, before the remaining three submissions. Explicit
+    # PTX multiplication retains two rounded products rather than contraction.
+    anchor = "        mma.accumulate_ = GMMA::ScaleOut::Zero;"
+    assert s.count(anchor) == 2
+    s = s.replace(anchor, "        float sf0, sf1;\n" + anchor)
+    assert s.count("        warpgroup_commit_batch();\n        float sf0, sf1;") == 2
+    s = s.replace("        warpgroup_commit_batch();\n        float sf0, sf1;",
+                  "        warpgroup_commit_batch();")
+    anchor = "          mma.accumulate_ = GMMA::ScaleOut::One;"
+    assert s.count(anchor) == 2
+    s = s.replace(anchor, anchor + "\n"
+        "          if constexpr (deepgemm_scale_order) {\n"
+        "            if (kk == 0) {\n"
+        "              asm volatile(\"mul.f32 %0, %1, %2;\"\n"
+        "                           : \"=f\"(sf0) : \"f\"(early_x0), \"f\"(early_ws));\n"
+        "              asm volatile(\"mul.f32 %0, %1, %2;\"\n"
+        "                           : \"=f\"(sf1) : \"f\"(early_x1), \"f\"(early_ws));\n"
+        "            }\n"
+        "          }")
+    anchor = "        if constexpr (Variant == 16) {\n          sf0 = a.limit;"
+    assert s.count(anchor) == 2
+    s = s.replace(anchor, "        if constexpr (deepgemm_scale_order) {\n"
+        "          // Products were calculated between the first two WGMMA calls.\n"
+        "        } else if constexpr (Variant == 16) {\n          sf0 = a.limit;")
     DEST.write_text(s)
     print(DEST)
 

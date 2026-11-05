@@ -13,6 +13,18 @@
 #ifndef FFN_EARLY_BARRIER_QUERY
 #define FFN_EARLY_BARRIER_QUERY 0
 #endif
+#ifndef FFN_DEEPGEMM_SCALE_ORDER
+#define FFN_DEEPGEMM_SCALE_ORDER 0
+#endif
+// DeepGEMM 5081f85: read B scales before the full wait and A scales before
+// WGMMA. Keep the loads explicit; ptxas still determines machine scheduling.
+// Schedule reference and upstream MIT license: SOURCES.md.
+__device__ __forceinline__ float load_scale_shared(const float* ptr) {
+  float value;
+  asm volatile("ld.shared.f32 %0, [%1];"
+               : "=f"(value) : "l"(__cvta_generic_to_shared(ptr)));
+  return value;
+}
 using namespace cute;
 using Fp8 = cutlass::float_e4m3_t;
 
@@ -157,6 +169,7 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
   using C = Config<Stages>;
   using Pipeline = typename C::Pipeline;
   constexpr bool early_query = FFN_EARLY_BARRIER_QUERY && Variant == 10;
+  constexpr bool deepgemm_scale_order = FFN_DEEPGEMM_SCALE_ORDER && Variant == 10;
   constexpr bool bare = Variant == 10 || Variant == 14 || Variant == 15 || Variant == 16;
   constexpr bool no_silu = bare || Variant == 12;
   constexpr bool silu_overlap = Variant != 0 && Variant != 6 && !no_silu;
@@ -243,9 +256,17 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
       next_full = {cutlass::BarrierStatus::WaitAgain};
       for (int k = 0; k < nk; ++k) {
         if (k % 256 == 0) load_weight_scales(sm, tn, k, nk, a);
+        float early_ws, early_x0, early_x1;
+        if constexpr (deepgemm_scale_order)
+          early_ws = load_scale_shared(&sm.scale_g[k % 256]);
         if constexpr (early_query) pipe.consumer_wait(state, next_full);
         else pipe.consumer_wait(state);
         int s = state.index();
+        if constexpr (deepgemm_scale_order) {
+          early_x0 = load_scale_shared(&sm.scale_x[s][get<0>(coord(0))]);
+          early_x1 = load_scale_shared(&sm.scale_x[s][get<0>(coord(2))]);
+        }
+        float sf0, sf1;
         mma.accumulate_ = GMMA::ScaleOut::Zero;
         warpgroup_fence_operand(part);
         warpgroup_arrive();
@@ -253,10 +274,19 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
         for (int kk = 0; kk < 4; ++kk) {
           gemm(mma, ra(_, _, kk, s), rb(_, _, kk, s), part);
           mma.accumulate_ = GMMA::ScaleOut::One;
+          if constexpr (deepgemm_scale_order) {
+            if (kk == 0) {
+              asm volatile("mul.f32 %0, %1, %2;"
+                           : "=f"(sf0) : "f"(early_x0), "f"(early_ws));
+              asm volatile("mul.f32 %0, %1, %2;"
+                           : "=f"(sf1) : "f"(early_x1), "f"(early_ws));
+            }
+          }
         }
         warpgroup_commit_batch();
-        float sf0, sf1;
-        if constexpr (Variant == 16) {
+        if constexpr (deepgemm_scale_order) {
+          // Products were calculated between the first two WGMMA calls.
+        } else if constexpr (Variant == 16) {
           sf0 = a.limit; sf1 = a.limit;  // runtime constant; preserve FP32 FMA
         } else {
           float ws = sm.scale_g[k % 256];
@@ -342,9 +372,17 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
       next_full = {cutlass::BarrierStatus::WaitAgain};
       for (int k = 0; k < nk; ++k) {
         if (nk > 256 && k % 256 == 0) load_weight_scales(sm, tn, k, nk, a);
+        float early_ws, early_x0, early_x1;
+        if constexpr (deepgemm_scale_order)
+          early_ws = load_scale_shared(&sm.scale_u[k % 256]);
         if constexpr (early_query) pipe.consumer_wait(state, next_full);
         else pipe.consumer_wait(state);
         int s = state.index();
+        if constexpr (deepgemm_scale_order) {
+          early_x0 = load_scale_shared(&sm.scale_x[s][get<0>(coord(0))]);
+          early_x1 = load_scale_shared(&sm.scale_x[s][get<0>(coord(2))]);
+        }
+        float sf0, sf1;
         mma.accumulate_ = GMMA::ScaleOut::Zero;
         warpgroup_fence_operand(part);
         warpgroup_arrive();
@@ -352,10 +390,19 @@ __global__ __launch_bounds__(384) void fused_ffn(FfnArgs a, __grid_constant__ co
         for (int kk = 0; kk < 4; ++kk) {
           gemm(mma, ra(_, _, kk, s), rb(_, _, kk, s), part);
           mma.accumulate_ = GMMA::ScaleOut::One;
+          if constexpr (deepgemm_scale_order) {
+            if (kk == 0) {
+              asm volatile("mul.f32 %0, %1, %2;"
+                           : "=f"(sf0) : "f"(early_x0), "f"(early_ws));
+              asm volatile("mul.f32 %0, %1, %2;"
+                           : "=f"(sf1) : "f"(early_x1), "f"(early_ws));
+            }
+          }
         }
         warpgroup_commit_batch();
-        float sf0, sf1;
-        if constexpr (Variant == 16) {
+        if constexpr (deepgemm_scale_order) {
+          // Products were calculated between the first two WGMMA calls.
+        } else if constexpr (Variant == 16) {
           sf0 = a.limit; sf1 = a.limit;  // runtime constant; preserve FP32 FMA
         } else {
           float ws = sm.scale_u[k % 256];
