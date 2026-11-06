@@ -57,6 +57,8 @@ def run_gemm_kstage_gpu(label, suite):
         report = "ffn-gemm-k256s3-uniform-desc-vs-private-scales-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
     elif suite == "deepgemm-align":
         report = "ffn-gemm-k256s3-direct-desc-early-scale-vs-uniform-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
+    elif suite == "v16-schedule":
+        report = "ffn-gemm-k256s3-v16-q4-after-lds-desc-pipeline-vs-compiler-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
     elif suite == "scale-schedule":
         report = "ffn-gemm-k256s3-sass-lds-interleave-late-fmul-vs-compiler-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
         if Path("/kstage-build/libgemm_kstage_four_desc.so").is_file():
@@ -70,7 +72,7 @@ def run_gemm_kstage_gpu(label, suite):
         *([("racecheck-smoke", [base.SANITIZER, "--tool", "racecheck", "--kernel-name", "kernel_substring=gemm_kstage", "--racecheck-report", "hazard", "--print-limit", "12", "--error-exitcode", "97"] + driver + ["race-smoke"])]
           if suite == "wg-arrive" else []),
         *([("racecheck", [base.SANITIZER, "--tool", "racecheck", "--error-exitcode", "97"] + driver + ["race"])]
-          if suite in ("wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align", "scale-schedule") else []),
+          if suite in ("wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align", "scale-schedule", "v16-schedule") else []),
         ("bench", driver + ["bench"]),
         ("ncu", ["/usr/local/cuda/bin/ncu", "--set", "full", "--clock-control", "none",
                  "--profile-from-start", "off", "--kernel-name", "regex:gemm_kstage|fused_ffn|sm90_fp8_gemm_1d2d",
@@ -90,8 +92,10 @@ def run_gemm_kstage_gpu(label, suite):
             try:
                 rc = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
                                     timeout=min(remaining, {"memcheck": 45, "synccheck": 40,
-                                                "racecheck-smoke": 25, "racecheck": 35, "bench": 60, "ncu": 90}.get(name, remaining))
-                                    if suite in ("wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align", "scale-schedule") else remaining).returncode
+                                                "racecheck-smoke": 25,
+                                                "racecheck": 55 if suite == "v16-schedule" else 35,
+                                                "bench": 60, "ncu": 90}.get(name, remaining))
+                                    if suite in ("wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align", "scale-schedule", "v16-schedule") else remaining).returncode
             except subprocess.TimeoutExpired:
                 rc = 124
                 log.write("\nBounded subprocess timeout\n")
@@ -112,12 +116,16 @@ def run_gemm_kstage_gpu(label, suite):
 @base.app.local_entrypoint()
 def gemm_kstage_main(label: str, volume_http_proxy: bool = False, suite: str = "stage"):
     assert re.fullmatch(r"[a-z0-9-]+", label)
-    assert suite in ("stage", "output-overlap", "half-output", "wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align", "scale-schedule")
+    assert suite in ("stage", "output-overlap", "half-output", "wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align", "scale-schedule", "v16-schedule")
+    if suite == "v16-schedule":
+        # The extra A-scale prefetch diagnostic failed full-shape equality.
+        # Reject its archived package instead of silently omitting that library.
+        assert not (PACKAGE/"libgemm_kstage_desc_prefetch_scale.so").exists(), "Rejected prefetch diagnostic package"
     out = base.ART/"evidence"/label
     out.mkdir(exist_ok=False)
     for name in ("gemm_kstage.cu", "gemm_kstage.h", "patch_kstage_sass.py", "bench_gemm_kstage.py",
                  "modal_gemm_kstage.py", "probe_kstage_layout.cu", "bench.py", "prepare_kstage_align.py",
-                 "patch_kstage_scale_schedule.py"):
+                 "patch_kstage_scale_schedule.py", "patch_kstage_v16_schedule.py"):
         shutil.copy2(base.HERE/name, out/name)
     shutil.copy2(PACKAGE/"patch.json", out/"patch.json")
     ledger_path = base.ART/"budget-ledger.json"

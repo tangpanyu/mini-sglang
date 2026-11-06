@@ -70,6 +70,9 @@ def main():
                 "k256_s3_wg_mbarrier_late_fmul": (2, 3, 14),
                 "k256_s3_wg_mbarrier_interleaved_lds": (2, 3, 14),
                 "k256_s3_wg_mbarrier_four_desc_interleaved": (2, 3, 14),
+                "k256_s3_wg_mbarrier_v16_q4_after_lds": (2, 3, 12),
+                "k256_s3_wg_mbarrier_v16_desc_pipeline": (2, 3, 12),
+                "k256_s3_wg_mbarrier_v16_desc_pipeline_q4_after_lds": (2, 3, 12),
             }[label]
             assert a.name() == "gemm_kstage"
             region = next(r for r in patch["kernels"]
