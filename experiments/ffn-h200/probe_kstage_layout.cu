@@ -78,6 +78,30 @@ template <int Chunks, int Stages, int OutputMode = 0> void check_layout() {
     for (int n : outputs) assert(n == 1);
   }
   for (int n : owned) assert(n == 1);
+  if constexpr (C::DirectDesc) {
+    // Check the exact descriptor-iterator offsets used by the original gemm()
+    // against the explicit atom path, for every consumer and input slot.
+    alignas(1024) Fp8 input[cosize_v<typename C::Layout>];
+    auto tensor = make_tensor(make_smem_ptr(input), typename C::Layout{});
+    for (int tid = 0; tid < 256; ++tid) {
+      auto thr = mma.get_slice(tid);
+      auto check_offsets = [&](auto partition) {
+        auto layout = replace<0>(recast<uint128_t const>(partition).layout(), Layout<_1, _0>{});
+        GmmaDescriptor base{};
+        base.reg32_[0] = 0x10000;
+        base.reg32_[1] = 0x40000040;
+        auto desc = make_tensor(GMMA::DescriptorIterator{base}, layout);
+        for (int s = 0; s < Chunks * Stages; ++s)
+          for (int kk = 0; kk < 4; ++kk) {
+            auto actual = desc(_, _, kk, s).data().desc_;
+            assert(actual.reg32_[0] == base.reg32_[0] + s * 1024 + kk * 2);
+            assert(actual.reg32_[1] == base.reg32_[1]);
+          }
+      };
+      check_offsets(thr.partition_A(tensor));
+      check_offsets(thr.partition_B(tensor));
+    }
+  }
   std::printf("PASS chunks=%d stages=%d output_mode=%d smem=%zu bytes input_slots=%d output_bytes=%d\n",
       Chunks, Stages, OutputMode, sizeof(typename C::Storage), Chunks * Stages,
       C::OutputElements * int(sizeof(Bf16)));
@@ -98,4 +122,7 @@ int main() {
   check_layout<2, 3, 9>();
   check_layout<2, 3, 10>();
   check_layout<2, 3, 11>();
+  check_layout<2, 3, 12>();
+  check_layout<2, 3, 13>();
+  check_layout<2, 3, 14>();
 }

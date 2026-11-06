@@ -1,5 +1,7 @@
 # 来源与对照口径
 
+`gemm_kstage.cu` 的 variant16/18 descriptor 调用与 variant17/18 scale 加载顺序参考 DeepGEMM `5081f8513af57e61696de4f4f04b0e707ffb503e` 的 `mma/sm90.cuh`、`ptx/ld_st.cuh` 和 `sm90_fp8_gemm_1d2d.cuh`：将 64 个 FP32 累加寄存器展开后调用同一个 CuTe MMA atom，descriptor 低 32 位加 16 字节单位的 stage/K 偏移；B scale 从已发布缓存读取，A scale 等输入 full 后读取。没有复制其 M256 任务调度或输出协议。上游 MIT 许可证见 `licenses/DeepGEMM.txt`。`prepare_kstage_align.py` 只核对和打包原始机器码，不实施 SASS 重排；`patch.json` 中 `changed_bytes=0`。
+
 `gemm_kstage.cu` 是从本目录 v10 顺序 G/U GEMM 和提前 full 查询方式整理的独立诊断。M128、K128/S5、K128/S6 与 K256/S3 共用模板；K256 由两套 K128 TMA 副本组成，每个 K128 独立 scale 累加。CUTLASS/CuTe 版本同下文固定 commit。BF16 输出使用 CuTe 的 128B swizzle 布局和 SM90 TMA store 包装，每个写者做 proxy fence，288 个参与线程通过 named barrier 交接，生产者等待 TMA source read 后允许复用输入 shared。此实现不是从 DeepGEMM 移植输出流水线。`patch_kstage_sass.py` 为记录 SHA 的构建将 Q4 放到 scale FMUL 前；保留 QGMMA 顺序，奇数 K128 尾块特化不改。K256/up 第一半块额外把 VIADD 的 stall 1 改为 5，以保留其结果到下一条 R2UR 的固定延迟；其余控制位不变，补丁清单逐项记录。
 
 `ffn_v10_waves.cuh` 从本目录 v10 的 gate/up 顺序、FP8 scale promotion 和 CuTe TMA 流水线整理而来，只用于无后处理诊断。`--v10-block-m 128/256` 使用同一循环骨架，两个计算 WG 各做一波/两波 M=64 的 WGMMA，所有 wave 共用每线程 64 个 `part`，另保留 64/128 个 FP32 长期累计结果。四 stage、提前 full 查询；只有最后一个 wave 完成后才释放输入 stage。G/U 不同时保留，数值校验使用可选 debug 输出。此方案参考 DeepGEMM `5081f85` 的 M-wave 划分，但未移植其调度器或 epilogue。`patch_v10_scale_sass.py --wave-m` 只接受记录过 SHA 的构建，保持全部 QGMMA 的 K 顺序，M256 第二波将 Q2/Q3/Q4 整段移到 scale FMUL 前；第一波原已提前发出，无需修改。补丁与原二进制、行号映射均保留于 builds。

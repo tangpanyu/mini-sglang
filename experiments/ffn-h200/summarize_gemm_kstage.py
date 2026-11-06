@@ -10,9 +10,14 @@ import ncu_report
 from summarize_v10_scale_sass import METRICS, STALLS, sample_rows
 
 
-def normalize(s):
+def normalize(s, base=None):
     # NCU renders the group suffix as R24.gsb0; cuobjdump uses R24, gsb0.
     s = s.replace(".gsb", ",gsb").replace(".reuse", "")
+    if base is not None:
+        # NCU branch destinations are loaded virtual addresses; cuobjdump
+        # displays byte offsets relative to the same function's first PC.
+        s = re.sub(r"(\bBRA\s+|\bBSSY\s+B\d+,\s*)(0x[0-9a-f]+)",
+                   lambda m: m[1] + hex(int(m[2], 16) - base), s)
     return re.sub(r"\s+", "", s).rstrip(";")
 
 
@@ -59,16 +64,22 @@ def main():
                 "k256_s3_wg_mbarrier_private_scales": (2, 3, 9),
                 "k256_s3_wg_mbarrier_single_arrive": (2, 3, 10),
                 "k256_s3_wg_mbarrier_uniform_desc": (2, 3, 11),
+                "k256_s3_wg_mbarrier_direct_desc": (2, 3, 12),
+                "k256_s3_wg_mbarrier_early_scales": (2, 3, 13),
+                "k256_s3_wg_mbarrier_direct_early": (2, 3, 14),
             }[label]
             assert a.name() == "gemm_kstage"
             region = next(r for r in patch["kernels"] if (r["chunks"], r["stages"], r.get("output_mode", 0)) == (chunks, stages, mode))
             for inst in region["instructions"]:
                 actual = a.sass_by_pc(base + int(inst["to_pc"], 16)).strip()
-                assert normalize(actual) == normalize(inst["sass"]), (label, inst, actual)
+                assert normalize(actual, base) == normalize(inst["sass"]), (label, inst, actual)
                 moved.append({"pc": inst["to_pc"], "sass": actual})
-            # Also verify compiler-generated candidates with an empty patch:
-            # their four Q4 -> scale FMUL -> wait windows must be present in
-            # the loaded kernel, not just in the local build's disassembly.
+            for inst in region.get("verified_sass", []):
+                actual = a.sass_by_pc(base + int(inst["pc"], 16)).strip()
+                assert normalize(actual, base) == normalize(inst["sass"]), (label, inst, actual)
+            # Check the recorded Q4/FMUL/wait PCs even for unpatched candidates.
+            # Early-scale schedules can place FMUL before Q2; do not silently
+            # require the old Q4-before-FMUL order for those experiments.
             for window in region["scale_windows"]:
                 q4 = a.sass_by_pc(base + int(window["q4_pc"], 16))
                 wait = a.sass_by_pc(base + int(window["wait_pc"], 16))

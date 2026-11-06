@@ -17,7 +17,8 @@ LABELS = ("k128_s5_tma", "k128_s6_tma", "k256_s3_tma", "k256_s2_alias_producer",
           "k256_s2_consumer_half_output", "k256_s3_consumer_half_output",
           "k256_s3_wg_mbarrier", "retired_wg_named", "k256_s3_wg_mbarrier_uniform",
           "k256_s3_wg_mbarrier_private_scales", "k256_s3_wg_mbarrier_single_arrive",
-          "k256_s3_wg_mbarrier_uniform_desc")
+          "k256_s3_wg_mbarrier_uniform_desc", "k256_s3_wg_mbarrier_direct_desc",
+          "k256_s3_wg_mbarrier_early_scales", "k256_s3_wg_mbarrier_direct_early")
 
 
 class Args(C.Structure):
@@ -28,6 +29,7 @@ class Args(C.Structure):
 
 class Engine:
     def __init__(self, name="libgemm_kstage.so"):
+        self.sha256 = hashlib.sha256((BUILD/name).read_bytes()).hexdigest()
         self.lib = C.CDLL(str(BUILD/name))
         self.lib.gemm_kstage_run.argtypes = [C.POINTER(Args), C.c_int, C.c_void_p]
         self.lib.gemm_kstage_run.restype = C.c_int
@@ -61,7 +63,9 @@ def validate(engine, original, old, shape, seed, graph=False, zero=False, varian
     checks = []
     for v in variants:
         name = LABELS[v]
-        for e, schedule in ((original, "compiler"), (engine, "interleaved")):
+        schedules = ((original, "compiler"), (engine, "interleaved")) \
+            if original.sha256 != engine.sha256 else ((engine, "compiler"),)
+        for e, schedule in schedules:
             print("CHECK_BEGIN", shape, name, schedule, flush=True)
             for x in output:
                 x.fill_(float("nan"))
@@ -98,7 +102,7 @@ def validate(engine, original, old, shape, seed, graph=False, zero=False, varian
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--mode", required=True, choices=("sanity", "sync", "race-smoke", "race", "bench", "profile"))
-    p.add_argument("--suite", choices=("stage", "output-overlap", "half-output", "wg-output", "wg-scales", "wg-arrive", "descriptor"), default="stage")
+    p.add_argument("--suite", choices=("stage", "output-overlap", "half-output", "wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align"), default="stage")
     p.add_argument("--out", required=True, type=Path)
     args = p.parse_args()
     args.out.mkdir(exist_ok=True, parents=True)
@@ -108,7 +112,7 @@ def main():
     variants = {"stage": (0, 1, 2), "output-overlap": (2, 3, 4, 5, 7),
                 "half-output": (2, 5, 8, 9), "wg-output": (2, 9, 10, 12),
                 "wg-scales": (9, 12, 13), "wg-arrive": (13, 14),
-                "descriptor": (13, 15)}[args.suite]
+                "descriptor": (13, 15), "deepgemm-align": (15, 16, 17, 18)}[args.suite]
     result = {"mode": args.mode, "device": str(torch.cuda.get_device_properties()),
                   "sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in BUILD.glob("*.so")}}
     result["suite"] = args.suite
@@ -138,9 +142,10 @@ def main():
             result["checks"].append({"shape": shape, "schedule": schedule,
                                      "independent_cpu_reference": comparisons, "guard_untouched": True})
     elif args.mode == "race":
-        race_variants = {"wg-scales": (13,), "wg-arrive": (14,), "descriptor": (15,)}.get(args.suite, (10, 12))
+        race_variants = {"wg-scales": (13,), "wg-arrive": (14,), "descriptor": (15,),
+                         "deepgemm-align": (16, 17, 18)}.get(args.suite, (10, 12))
         race_shapes = ((129, 384, 256), (17, 32896, 128), (17024, 256, 128)) \
-            if args.suite in ("wg-scales", "wg-arrive", "descriptor") else ((17, 128, 128), (129, 384, 256))
+            if args.suite in ("wg-scales", "wg-arrive", "descriptor", "deepgemm-align") else ((17, 128, 128), (129, 384, 256))
         if args.suite == "wg-arrive":
             race_shapes = race_shapes[1:]  # The separately gated smoke test covered the first shape.
         result["checks"] = [validate(engine, original, old, shape, 217, variants=race_variants)

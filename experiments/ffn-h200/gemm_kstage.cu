@@ -23,6 +23,9 @@ using Bf16 = cutlass::bfloat16_t;
 // Mode 10 is diagnostic only: H200 racecheck reports output-slot WAW hazards.
 // Keep mode 9 as the validated baseline; no timing result is accepted for 10.
 // 11 = mode 9 with warp-uniform A/B descriptor bases, as in DeepGEMM.
+// 12 = mode 11, explicit descriptor offsets and direct CuTe MMA atom calls.
+// 13 = mode 11, B scales before full wait and A scales before WGMMA fence.
+// 14 = both changes. Modes 12..14 keep the validated mode 9 output protocol.
 // Mode 7 was an experimental named-barrier control, withdrawn after racecheck.
 template <int Chunks, int Stages, int OutputMode = 0>
 struct KStageConfig {
@@ -37,7 +40,9 @@ struct KStageConfig {
   using Mma = decltype(make_tiled_mma(SM90_64x128x32_F32E4M3E4M3_SS_TN<>{},
       cute::Layout<Shape<_2, _1, _1>>{}));
   using Pipeline = cutlass::PipelineTmaAsync<Stages>;
-  static constexpr bool UniformDesc = OutputMode == 11;
+  static constexpr bool DirectDesc = OutputMode == 12 || OutputMode == 14;
+  static constexpr bool EarlyScale = OutputMode == 13 || OutputMode == 14;
+  static constexpr bool UniformDesc = OutputMode >= 11 && OutputMode <= 14;
   static constexpr bool SingleOutputArrive = OutputMode == 10;
   static constexpr bool WgScales = OutputMode == 9 || SingleOutputArrive || UniformDesc;
   static constexpr bool WgOutput = OutputMode == 6 || OutputMode == 8 || WgScales;
@@ -65,6 +70,21 @@ struct KStageConfig {
       std::conditional_t<OutputMode == 0, InputStorage, SeparateStorage>>;
   static_assert(sizeof(Storage) <= 227 * 1024);
 };
+
+// Same atom and argument expansion as DeepGEMM's FP8MMA wrapper. Layout and
+// output ownership still come from CuTe; only descriptor arithmetic is explicit.
+template <class Part, size_t... I>
+CUTE_DEVICE void kstage_wgmma(uint64_t const& a_desc, uint64_t const& b_desc,
+                             Part& part, bool accumulate, cute::index_sequence<I...>) {
+  SM90::GMMA::MMA_64x128x32_F32E4M3E4M3_SS_TN<>::fma(
+      a_desc, b_desc, part(I)..., accumulate ? GMMA::ScaleOut::One : GMMA::ScaleOut::Zero);
+}
+
+CUTE_DEVICE float kstage_ld_scale(float const* ptr) {
+  float value;
+  asm volatile("ld.shared.f32 %0, [%1];" : "=f"(value) : "l"(__cvta_generic_to_shared(ptr)));
+  return value;
+}
 
 // Output participants execute different producer/consumer code paths, so use
 // barrier.sync/arrive, NOT bar.sync/arrive (the .aligned shorthand).
@@ -263,6 +283,8 @@ __global__ __launch_bounds__(384) void gemm_kstage(
     };
     auto ra = uniform_fragment(thr.make_fragment_A(thr.partition_A(sx)));
     auto rb = uniform_fragment(thr.make_fragment_B(thr.partition_B(sw)));
+    auto a_desc = ra.data().desc_, b_desc = rb.data().desc_;
+    const uint32_t a_base_lo = a_desc.reg32_[0], b_base_lo = b_desc.reg32_[0];
     auto part = thr.make_fragment_C(coord), acc = thr.make_fragment_C(coord);
     static_assert(size(part) == 64);
     typename Pipeline::PipelineState state;
@@ -302,25 +324,59 @@ __global__ __launch_bounds__(384) void gemm_kstage(
               cutlass::arch::NamedBarrier::sync(256, 0);
             }
           }
+          float b_scale[Chunks];
+          if constexpr (C::EarlyScale) {
+            // The WG-local cache is already published. These reads do not
+            // depend on this input stage, unlike the A scales below.
+#pragma unroll
+            for (int half = 0; half < Chunks; ++half) {
+              if constexpr (Tail) if (k + half >= nk) break;
+              b_scale[half] = kstage_ld_scale((kind == 0 ? sg : su) + (k + half) % 256);
+            }
+          }
           pipe.consumer_wait(state, next_full);
           int slot = state.index() * Chunks;
+          const uint32_t a_stage_lo = a_base_lo + slot * (128 * 128 / 16);
+          const uint32_t b_stage_lo = b_base_lo + slot * (128 * 128 / 16);
 #pragma unroll
           for (int half = 0; half < Chunks; ++half) {
             if constexpr (Tail) if (k + half >= nk) break;
+            float a_scale_0, a_scale_1;
+            if constexpr (C::EarlyScale) {
+              // The full barrier covers this K128's A-scale TMA. Read before
+              // WGMMA fence; keep the input slot until both K128 waves finish.
+              a_scale_0 = kstage_ld_scale(&sm.sx[slot + half][get<0>(coord(0))]);
+              a_scale_1 = kstage_ld_scale(&sm.sx[slot + half][get<0>(coord(2))]);
+            }
             mma.accumulate_ = GMMA::ScaleOut::Zero;
             warpgroup_fence_operand(part);
             warpgroup_arrive();
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
-              gemm(mma, ra(_, _, kk, slot + half), rb(_, _, kk, slot + half), part);
-              mma.accumulate_ = GMMA::ScaleOut::One;
+              if constexpr (C::DirectDesc) {
+                a_desc.reg32_[0] = a_stage_lo + half * (128 * 128 / 16) + kk * (32 / 16);
+                b_desc.reg32_[0] = b_stage_lo + half * (128 * 128 / 16) + kk * (32 / 16);
+                kstage_wgmma(a_desc, b_desc, part, kk != 0, cute::make_index_sequence<64>{});
+              } else {
+                gemm(mma, ra(_, _, kk, slot + half), rb(_, _, kk, slot + half), part);
+                mma.accumulate_ = GMMA::ScaleOut::One;
+              }
             }
             warpgroup_commit_batch();
-            float ws = kind == 0 ? sg[(k + half) % 256] : su[(k + half) % 256];
-            float sf0 = sm.sx[slot + half][get<0>(coord(0))] * ws;
-            float sf1 = sm.sx[slot + half][get<0>(coord(2))] * ws;
+            float sf0, sf1;
+            if constexpr (!C::EarlyScale) {
+              float ws = kind == 0 ? sg[(k + half) % 256] : su[(k + half) % 256];
+              sf0 = sm.sx[slot + half][get<0>(coord(0))] * ws;
+              sf1 = sm.sx[slot + half][get<0>(coord(2))] * ws;
+            }
             warpgroup_wait<0>();
             warpgroup_fence_operand(part);
+            if constexpr (C::EarlyScale) {
+              // As in DeepGEMM, products depend on scale loads, not on part.
+              // ptxas may schedule these before the wait; inspect real SASS.
+              sf0 = a_scale_0 * b_scale[half];
+              sf1 = a_scale_1 * b_scale[half];
+            }
             if constexpr (!Tail) {
               if (half == Chunks - 1) {
                 pipe.consumer_release(state);
@@ -497,6 +553,9 @@ extern "C" int gemm_kstage_run(const GemmKStageArgs* a, int variant, cudaStream_
     case 13: return launch_kstage<2, 3, 9>(*a, stream);
     case 14: return launch_kstage<2, 3, 10>(*a, stream);
     case 15: return launch_kstage<2, 3, 11>(*a, stream);
+    case 16: return launch_kstage<2, 3, 12>(*a, stream);
+    case 17: return launch_kstage<2, 3, 13>(*a, stream);
+    case 18: return launch_kstage<2, 3, 14>(*a, stream);
     default: return cudaErrorInvalidValue;
   }
 }
