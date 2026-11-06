@@ -67,9 +67,14 @@ def main():
                 "k256_s3_wg_mbarrier_direct_desc": (2, 3, 12),
                 "k256_s3_wg_mbarrier_early_scales": (2, 3, 13),
                 "k256_s3_wg_mbarrier_direct_early": (2, 3, 14),
+                "k256_s3_wg_mbarrier_late_fmul": (2, 3, 14),
+                "k256_s3_wg_mbarrier_interleaved_lds": (2, 3, 14),
+                "k256_s3_wg_mbarrier_four_desc_interleaved": (2, 3, 14),
             }[label]
             assert a.name() == "gemm_kstage"
-            region = next(r for r in patch["kernels"] if (r["chunks"], r["stages"], r.get("output_mode", 0)) == (chunks, stages, mode))
+            region = next(r for r in patch["kernels"]
+                          if (r["chunks"], r["stages"], r.get("output_mode", 0)) == (chunks, stages, mode)
+                          and r.get("label", label) == label)
             for inst in region["instructions"]:
                 actual = a.sass_by_pc(base + int(inst["to_pc"], 16)).strip()
                 assert normalize(actual, base) == normalize(inst["sass"]), (label, inst, actual)

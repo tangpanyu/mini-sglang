@@ -19,6 +19,8 @@ if modal.is_local():
     manifest = json.loads((PACKAGE/"patch.json").read_text())
     assert hashlib.sha256((PACKAGE/"libgemm_kstage.so").read_bytes()).hexdigest() == manifest["result_sha256"]
     assert hashlib.sha256((PACKAGE/"libgemm_kstage_original.so").read_bytes()).hexdigest() == manifest["source_sha256"]
+    for name, digest in manifest.get("libraries", {}).items():
+        assert hashlib.sha256((PACKAGE/name).read_bytes()).hexdigest() == digest
     old_manifest = json.loads((OLD/"patch.json").read_text())
     assert hashlib.sha256((OLD/"libffn_interleaved.so").read_bytes()).hexdigest() == old_manifest["result_sha256"]
     image = image.add_local_dir(PACKAGE, "/kstage-build", ignore=["*.sass", "*.txt"])
@@ -55,6 +57,12 @@ def run_gemm_kstage_gpu(label, suite):
         report = "ffn-gemm-k256s3-uniform-desc-vs-private-scales-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
     elif suite == "deepgemm-align":
         report = "ffn-gemm-k256s3-direct-desc-early-scale-vs-uniform-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
+    elif suite == "scale-schedule":
+        report = "ffn-gemm-k256s3-sass-lds-interleave-late-fmul-vs-compiler-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
+        if Path("/kstage-build/libgemm_kstage_four_desc.so").is_file():
+            report = "ffn-gemm-k256s3-sass-four-desc-lds-interleave-late-fmul-vs-compiler-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
+    launch_count = "12" if suite == "scale-schedule" and Path("/kstage-build/libgemm_kstage_four_desc.so").is_file() else \
+                   {"output-overlap": "12", "wg-scales": "8", "wg-arrive": "6", "descriptor": "6"}.get(suite, "10")
     commands = [
         ("memcheck", [base.SANITIZER, "--tool", "memcheck", "--error-exitcode", "97"] + driver + ["sanity"]),
         *([("synccheck", [base.SANITIZER, "--tool", "synccheck", "--error-exitcode", "97"] + driver + ["sync"])]
@@ -62,11 +70,11 @@ def run_gemm_kstage_gpu(label, suite):
         *([("racecheck-smoke", [base.SANITIZER, "--tool", "racecheck", "--kernel-name", "kernel_substring=gemm_kstage", "--racecheck-report", "hazard", "--print-limit", "12", "--error-exitcode", "97"] + driver + ["race-smoke"])]
           if suite == "wg-arrive" else []),
         *([("racecheck", [base.SANITIZER, "--tool", "racecheck", "--error-exitcode", "97"] + driver + ["race"])]
-          if suite in ("wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align") else []),
+          if suite in ("wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align", "scale-schedule") else []),
         ("bench", driver + ["bench"]),
         ("ncu", ["/usr/local/cuda/bin/ncu", "--set", "full", "--clock-control", "none",
                  "--profile-from-start", "off", "--kernel-name", "regex:gemm_kstage|fused_ffn|sm90_fp8_gemm_1d2d",
-                 "--launch-count", {"output-overlap": "12", "wg-scales": "8", "wg-arrive": "6", "descriptor": "6"}.get(suite, "10"), "--import-source", "yes", "--source-folders", "/kstage-build,/cache/deepgemm",
+                 "--launch-count", launch_count, "--import-source", "yes", "--source-folders", "/kstage-build,/cache/deepgemm",
                  "--force-overwrite", "-o", str(out/report)] + driver + ["profile"]),
     ]
     if suite == "wg-arrive":
@@ -83,7 +91,7 @@ def run_gemm_kstage_gpu(label, suite):
                 rc = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
                                     timeout=min(remaining, {"memcheck": 45, "synccheck": 40,
                                                 "racecheck-smoke": 25, "racecheck": 35, "bench": 60, "ncu": 90}.get(name, remaining))
-                                    if suite in ("wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align") else remaining).returncode
+                                    if suite in ("wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align", "scale-schedule") else remaining).returncode
             except subprocess.TimeoutExpired:
                 rc = 124
                 log.write("\nBounded subprocess timeout\n")
@@ -104,11 +112,12 @@ def run_gemm_kstage_gpu(label, suite):
 @base.app.local_entrypoint()
 def gemm_kstage_main(label: str, volume_http_proxy: bool = False, suite: str = "stage"):
     assert re.fullmatch(r"[a-z0-9-]+", label)
-    assert suite in ("stage", "output-overlap", "half-output", "wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align")
+    assert suite in ("stage", "output-overlap", "half-output", "wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align", "scale-schedule")
     out = base.ART/"evidence"/label
     out.mkdir(exist_ok=False)
     for name in ("gemm_kstage.cu", "gemm_kstage.h", "patch_kstage_sass.py", "bench_gemm_kstage.py",
-                 "modal_gemm_kstage.py", "probe_kstage_layout.cu", "bench.py", "prepare_kstage_align.py"):
+                 "modal_gemm_kstage.py", "probe_kstage_layout.cu", "bench.py", "prepare_kstage_align.py",
+                 "patch_kstage_scale_schedule.py"):
         shutil.copy2(base.HERE/name, out/name)
     shutil.copy2(PACKAGE/"patch.json", out/"patch.json")
     ledger_path = base.ART/"budget-ledger.json"

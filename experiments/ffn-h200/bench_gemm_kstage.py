@@ -48,7 +48,7 @@ def allocate(shape):
     return scratch, output, guards
 
 
-def validate(engine, original, old, shape, seed, graph=False, zero=False, variants=range(3)):
+def validate(engine, original, old, shape, seed, graph=False, zero=False, variants=range(3), extra_engines=()):
     tensors, _, _ = inputs(*shape, seed=seed, zero=zero)
     m, _, n = shape
     scratch, output, guards = allocate(shape)
@@ -63,7 +63,7 @@ def validate(engine, original, old, shape, seed, graph=False, zero=False, varian
     checks = []
     for v in variants:
         name = LABELS[v]
-        schedules = ((original, "compiler"), (engine, "interleaved")) \
+        schedules = ((original, "compiler"), *extra_engines, (engine, "interleaved")) \
             if original.sha256 != engine.sha256 else ((engine, "compiler"),)
         for e, schedule in schedules:
             print("CHECK_BEGIN", shape, name, schedule, flush=True)
@@ -76,19 +76,20 @@ def validate(engine, original, old, shape, seed, graph=False, zero=False, varian
             assert all((g[:128] == -1234).all() and (g[-128:] == -1234).all() for g in guards)
             checks.append({"variant": name, "schedule": schedule, "bf16_bitwise": True, "guard_untouched": True})
         if graph:
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
-                engine.run(tensors, scratch, output, v)
-            for s in tensors[3:]:
-                saved = s.clone()
-                s.mul_(1.125)
-                g.replay()
+            for graph_engine in (engine, *(e for e, _ in extra_engines)):
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    graph_engine.run(tensors, scratch, output, v)
+                for s in tensors[3:]:
+                    saved = s.clone()
+                    s.mul_(1.125)
+                    g.replay()
+                    reference_old()
+                    torch.cuda.synchronize()
+                    assert all(torch.equal(a, b.to(torch.bfloat16)) for a, b in zip(output, debug))
+                    s.copy_(saved)
                 reference_old()
                 torch.cuda.synchronize()
-                assert all(torch.equal(a, b.to(torch.bfloat16)) for a, b in zip(output, debug))
-                s.copy_(saved)
-            reference_old()
-            torch.cuda.synchronize()
     result = {"shape": shape, "seed": seed, "zero": zero, "checks": checks, "graph_scale_mutations": graph}
     if m <= 300 and shape[1] <= 512:
         ref = reference(tensors)
@@ -102,17 +103,23 @@ def validate(engine, original, old, shape, seed, graph=False, zero=False, varian
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--mode", required=True, choices=("sanity", "sync", "race-smoke", "race", "bench", "profile"))
-    p.add_argument("--suite", choices=("stage", "output-overlap", "half-output", "wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align"), default="stage")
+    p.add_argument("--suite", choices=("stage", "output-overlap", "half-output", "wg-output", "wg-scales", "wg-arrive", "descriptor", "deepgemm-align", "scale-schedule"), default="stage")
     p.add_argument("--out", required=True, type=Path)
     args = p.parse_args()
     args.out.mkdir(exist_ok=True, parents=True)
     engine, original = Engine(), Engine("libgemm_kstage_original.so")
+    late_fmul = Engine("libgemm_kstage_late_fmul.so") if args.suite == "scale-schedule" else None
+    four_desc = Engine("libgemm_kstage_four_desc.so") \
+        if args.suite == "scale-schedule" and (BUILD/"libgemm_kstage_four_desc.so").is_file() else None
+    extra = (((late_fmul, "late_fmul"),) if late_fmul else ()) + \
+            (((four_desc, "four_desc_interleaved"),) if four_desc else ())
     old = Kernels(str(BUILD/"libffn_m128s5.so"))
     # Retire the two-issuer candidate (6); keep its ID/label for archived reports.
     variants = {"stage": (0, 1, 2), "output-overlap": (2, 3, 4, 5, 7),
                 "half-output": (2, 5, 8, 9), "wg-output": (2, 9, 10, 12),
                 "wg-scales": (9, 12, 13), "wg-arrive": (13, 14),
-                "descriptor": (13, 15), "deepgemm-align": (15, 16, 17, 18)}[args.suite]
+                "descriptor": (13, 15), "deepgemm-align": (15, 16, 17, 18),
+                "scale-schedule": (18,)}[args.suite]
     result = {"mode": args.mode, "device": str(torch.cuda.get_device_properties()),
                   "sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in BUILD.glob("*.so")}}
     result["suite"] = args.suite
@@ -143,23 +150,23 @@ def main():
                                      "independent_cpu_reference": comparisons, "guard_untouched": True})
     elif args.mode == "race":
         race_variants = {"wg-scales": (13,), "wg-arrive": (14,), "descriptor": (15,),
-                         "deepgemm-align": (16, 17, 18)}.get(args.suite, (10, 12))
+                         "deepgemm-align": (16, 17, 18), "scale-schedule": (18,)}.get(args.suite, (10, 12))
         race_shapes = ((129, 384, 256), (17, 32896, 128), (17024, 256, 128)) \
-            if args.suite in ("wg-scales", "wg-arrive", "descriptor", "deepgemm-align") else ((17, 128, 128), (129, 384, 256))
+            if args.suite in ("wg-scales", "wg-arrive", "descriptor", "deepgemm-align", "scale-schedule") else ((17, 128, 128), (129, 384, 256))
         if args.suite == "wg-arrive":
             race_shapes = race_shapes[1:]  # The separately gated smoke test covered the first shape.
-        result["checks"] = [validate(engine, original, old, shape, 217, variants=race_variants)
+        result["checks"] = [validate(engine, original, old, shape, 217, variants=race_variants, extra_engines=extra)
                             for shape in race_shapes]
     elif args.mode == "sync":
         # More than 132 tiles exercises reuse of READY/FREE across persistent tasks.
-        result["checks"] = [validate(engine, original, old, shape, 117, variants=variants) for shape in
+        result["checks"] = [validate(engine, original, old, shape, 117, variants=variants, extra_engines=extra) for shape in
                             ((129, 384, 256), (17024, 256, 128))]
     elif args.mode == "sanity":
-        result["checks"] = [validate(engine, original, old, shape, 713, graph=True, variants=variants) for shape in
+        result["checks"] = [validate(engine, original, old, shape, 713, graph=True, variants=variants, extra_engines=extra) for shape in
                             ((17, 128, 128), (129, 384, 256), (129, 512, 256), (129, 32896, 128))]
     else:
         if args.mode == "bench":
-            result["checks"] = [validate(engine, original, old, shape, seed, graph=shape[0] < 300, zero=z, variants=variants)
+            result["checks"] = [validate(engine, original, old, shape, seed, graph=shape[0] < 300, zero=z, variants=variants, extra_engines=extra)
                                 for shape, seed, z in [((257, 512, 256), 29, False),
                                                       ((17, 256, 128), 19, True),
                                                       ((2048, 4096, 12288), 1147, False)]]
@@ -169,6 +176,15 @@ def main():
         q = torch.empty((shape[0], shape[2]), device="cuda", dtype=torch.float8_e4m3fn)
         scale = torch.empty((shape[0], shape[2]//128), device="cuda")
         funcs = {LABELS[v]: (lambda v=v: engine.run(tensors, scratch, output, v)) for v in variants}
+        if late_fmul:
+            funcs = {
+                LABELS[16]: lambda: original.run(tensors, scratch, output, 16),
+                LABELS[18]: lambda: original.run(tensors, scratch, output, 18),
+                "k256_s3_wg_mbarrier_late_fmul": lambda: late_fmul.run(tensors, scratch, output, 18),
+                "k256_s3_wg_mbarrier_interleaved_lds": lambda: engine.run(tensors, scratch, output, 18),
+            }
+            if four_desc:
+                funcs["k256_s3_wg_mbarrier_four_desc_interleaved"] = lambda: four_desc.run(tensors, scratch, output, 18)
         if args.suite == "stage":
             funcs["v10_k128_s5_no_output"] = lambda: old.fused(tensors, q, scale, 10)
         # The runner makes NVCC version queries work but rejects compilation.
@@ -179,10 +195,15 @@ def main():
             def dg():
                 deep_gemm.fp8_gemm_nt((tensors[0], tensors[3]), (w, sw), gu)
             dg()
-            funcs[LABELS[variants[-1]]]()
+            engine.run(tensors, scratch, output, variants[-1])
             torch.cuda.synchronize()
             result["deepgemm_reference"] = [metrics(output[0], gu[:, :shape[2]]), metrics(output[1], gu[:, shape[2]:])]
             assert all(x["finite"] and x["nrmse"] < .02 for x in result["deepgemm_reference"])
+            if four_desc:
+                four_desc.run(tensors, scratch, output, 18)
+                torch.cuda.synchronize()
+                result["four_desc_deepgemm_reference"] = [metrics(output[0], gu[:, :shape[2]]), metrics(output[1], gu[:, shape[2]:])]
+                assert torch.equal(output[0], gu[:, :shape[2]]) and torch.equal(output[1], gu[:, shape[2]:])
             funcs["deepgemm_bf16_output"] = dg
         except RuntimeError as exc:
             if "NVCC compilation failed" not in str(exc):
