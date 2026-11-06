@@ -43,10 +43,12 @@ def run_gemm_kstage_gpu(label, suite):
     report = "ffn-gemm-k128s5-k128s6-k256s3-tma-vs-v10-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
     if suite == "output-overlap":
         report = "ffn-gemm-k256-output-producer-vs-consumer-single-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
+    elif suite == "half-output":
+        report = "ffn-gemm-k256-half-output-s2-s3-vs-alias-s3-full-output-s2-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
     commands = [
         ("memcheck", [base.SANITIZER, "--tool", "memcheck", "--error-exitcode", "97"] + driver + ["sanity"]),
         *([("synccheck", [base.SANITIZER, "--tool", "synccheck", "--error-exitcode", "97"] + driver + ["sync"])]
-          if suite == "output-overlap" else []),
+          if suite != "stage" else []),
         ("bench", driver + ["bench"]),
         ("ncu", ["/usr/local/cuda/bin/ncu", "--set", "full", "--clock-control", "none",
                  "--profile-from-start", "off", "--kernel-name", "regex:gemm_kstage|fused_ffn|sm90_fp8_gemm_1d2d",
@@ -83,7 +85,7 @@ def run_gemm_kstage_gpu(label, suite):
 @base.app.local_entrypoint()
 def gemm_kstage_main(label: str, volume_http_proxy: bool = False, suite: str = "stage"):
     assert re.fullmatch(r"[a-z0-9-]+", label)
-    assert suite in ("stage", "output-overlap")
+    assert suite in ("stage", "output-overlap", "half-output")
     out = base.ART/"evidence"/label
     out.mkdir(exist_ok=False)
     for name in ("gemm_kstage.cu", "gemm_kstage.h", "patch_kstage_sass.py", "bench_gemm_kstage.py",

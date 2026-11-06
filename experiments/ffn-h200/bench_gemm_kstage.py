@@ -13,7 +13,8 @@ from bench import Kernels, check, inputs, metrics, ptr, reference, timing
 BUILD = Path(os.environ.get("GEMM_KSTAGE_BUILD", "/kstage-build"))
 LABELS = ("k128_s5_tma", "k128_s6_tma", "k256_s3_tma", "k256_s2_alias_producer",
           "k256_s2_consumer_immediate", "k256_s2_consumer_deferred_one",
-          "k256_s2_consumer_deferred_two", "k256_s2_producer_handoff")
+          "k256_s2_consumer_deferred_two", "k256_s2_producer_handoff",
+          "k256_s2_consumer_half_output", "k256_s3_consumer_half_output")
 
 
 class Args(C.Structure):
@@ -93,14 +94,15 @@ def validate(engine, original, old, shape, seed, graph=False, zero=False, varian
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--mode", required=True, choices=("sanity", "sync", "bench", "profile"))
-    p.add_argument("--suite", choices=("stage", "output-overlap"), default="stage")
+    p.add_argument("--suite", choices=("stage", "output-overlap", "half-output"), default="stage")
     p.add_argument("--out", required=True, type=Path)
     args = p.parse_args()
     args.out.mkdir(exist_ok=True, parents=True)
     engine, original = Engine(), Engine("libgemm_kstage_original.so")
     old = Kernels(str(BUILD/"libffn_m128s5.so"))
     # Retire the two-issuer candidate (6); keep its ID/label for archived reports.
-    variants = (2, 3, 4, 5, 7) if args.suite == "output-overlap" else range(3)
+    variants = {"stage": (0, 1, 2), "output-overlap": (2, 3, 4, 5, 7),
+                "half-output": (2, 5, 8, 9)}[args.suite]
     result = {"mode": args.mode, "device": str(torch.cuda.get_device_properties()),
                   "sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in BUILD.glob("*.so")}}
     result["suite"] = args.suite

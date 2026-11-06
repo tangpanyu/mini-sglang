@@ -23,28 +23,35 @@ template <int Chunks, int Stages, int OutputMode = 0> void check_layout() {
         assert(off >= s * 16384 && off < (s + 1) * 16384);
         assert(++seen.at(off) == 1);
       }
-  std::vector<int> outputs(128 * 128), owned(128 * 128);
+  std::vector<int> owned(128 * 128);
   typename C::Mma mma;
-  for (int tid = 0; tid < 256; ++tid) {
-    auto thr = mma.get_slice(tid);
-    auto coord = thr.partition_C(make_identity_tensor(Shape<_128, _128>{}));
-    for (int i = 0; i < size(coord); i += 2) {
-      int r = get<0>(coord(i)), c = get<1>(coord(i));
-      assert(get<0>(coord(i + 1)) == r && get<1>(coord(i + 1)) == c + 1);
-      int off = (c / 64) * 8192 + typename C::OutputLayout{}(r, c % 64);
-      // Independent TMA 128B contract: XOR the 16-byte bank group with row%8.
-      int expected = (c / 64) * 8192 + r * 64 + ((c % 64) ^ ((r % 8) * 8));
-      assert(off == expected);
-      assert(off % 2 == 0);
-      for (int j = 0; j < 2; ++j) {
-        assert(++outputs.at(off + j) == 1);
-        assert(++owned.at(r * 128 + c + j) == 1);
+  for (int half = 0; half < (OutputMode == 5 ? 2 : 1); ++half) {
+    std::vector<int> outputs(C::OutputElements);
+    for (int tid = 0; tid < 256; ++tid) {
+      auto thr = mma.get_slice(tid);
+      auto coord = thr.partition_C(make_identity_tensor(Shape<_128, _128>{}));
+      for (int i = 0; i < size(coord); i += 2) {
+        int r = get<0>(coord(i)), c = get<1>(coord(i));
+        if constexpr (OutputMode == 5) if (c / 64 != half) continue;
+        assert(get<0>(coord(i + 1)) == r && get<1>(coord(i + 1)) == c + 1);
+        int base = OutputMode == 5 ? 0 : (c / 64) * 8192;
+        int off = base + typename C::OutputLayout{}(r, c % 64);
+        // Independent TMA 128B contract: XOR the 16-byte bank group with row%8.
+        int expected = base + r * 64 + ((c % 64) ^ ((r % 8) * 8));
+        assert(off == expected);
+        assert(off % 2 == 0);
+        for (int j = 0; j < 2; ++j) {
+          assert(++outputs.at(off + j) == 1);
+          assert(++owned.at(r * 128 + c + j) == 1);
+        }
       }
     }
+    for (int n : outputs) assert(n == 1);
   }
-  for (int n : outputs) assert(n == 1);
-  std::printf("PASS chunks=%d stages=%d output_mode=%d smem=%zu bytes input_slots=%d output_bytes=32768\n",
-      Chunks, Stages, OutputMode, sizeof(typename C::Storage), Chunks * Stages);
+  for (int n : owned) assert(n == 1);
+  std::printf("PASS chunks=%d stages=%d output_mode=%d smem=%zu bytes input_slots=%d output_bytes=%d\n",
+      Chunks, Stages, OutputMode, sizeof(typename C::Storage), Chunks * Stages,
+      C::OutputElements * int(sizeof(Bf16)));
 }
 int main() {
   check_layout<1, 5>();
@@ -55,4 +62,6 @@ int main() {
   check_layout<2, 2, 2>();
   check_layout<2, 2, 3>();
   check_layout<2, 2, 4>();
+  check_layout<2, 2, 5>();
+  check_layout<2, 3, 5>();
 }

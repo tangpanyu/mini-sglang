@@ -49,6 +49,20 @@ REVISIONS = {
         (2, 2, 3): [],
         (2, 2, 4): [(0x1250, 3), (0x19a0, 3), (0x3330, 5), (0x3a90, 3)],
     },
+    # Half-output reuse: the first K128 of each GEMM is already interleaved;
+    # move Q4 before both FMULs in the second K128. Old kernels are byte-identical.
+    "7b7a4c59a7a0e1aadd923abc217fdd697ff14a73bbcbdf2803b560d6cd9fbba0": {
+        (1, 5, 0): [(0x12f0, 3), (0x2be0, 3)],
+        (1, 6, 0): [(0x1310, 3), (0x2c00, 3)],
+        (2, 3, 0): [(0x1250, 3), (0x19a0, 3), (0x31e0, 4), (0x3950, 3)],
+        (2, 2, 0): [(0x1230, 3), (0x1980, 3), (0x31c0, 4), (0x3930, 3)],
+        (2, 2, 1): [],
+        (2, 2, 2): [],
+        (2, 2, 3): [],
+        (2, 2, 4): [(0x1250, 3), (0x19a0, 3), (0x3330, 5), (0x3a90, 3)],
+        (2, 2, 5): [(0x1980, 3), (0x3b80, 3)],
+        (2, 3, 5): [(0x19a0, 3), (0x3ba0, 3)],
+    },
 }
 
 
@@ -164,6 +178,16 @@ def main():
         assert all(after[pc] == before[reverse.get(pc, pc)] for pc in before)
         assert [x for x in before.values() if x.startswith("QGMMA")] == \
                [x for x in after.values() if x.startswith("QGMMA")]
+        pairs = [pc for pc, op in after.items() if op.startswith("FMUL ") and
+                 after.get(pc + 16, "").startswith("FMUL ")]
+        assert len(pairs) == 2 * item["chunks"]
+        item["scale_windows"] = []
+        for pc in pairs:
+            q4 = max(p for p, op in after.items() if p < pc and op.startswith("QGMMA") and "gsb0" in op)
+            wait = min(p for p, op in after.items() if p > q4 and op.startswith("WARPGROUP.DEPBAR"))
+            assert q4 < pc < pc + 16 < wait
+            item["scale_windows"].append({"q4_pc": hex(q4), "fmul_pcs": [hex(pc), hex(pc + 16)],
+                                          "wait_pc": hex(wait)})
         after_sass.append(sass)
     for name in ("gemm_kstage.cu", "gemm_kstage.h", "tile_order.h", "build.json"):
         shutil.copy2(args.source.parent/name, args.out/name)

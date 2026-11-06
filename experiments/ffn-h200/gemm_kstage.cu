@@ -15,6 +15,7 @@ using Bf16 = cutlass::bfloat16_t;
 // OutputMode: 0 = producer store using X; 1 = separate output, immediate wait;
 // 2 = separate output, deferred wait; 3 = deferred wait with two issuing threads.
 // 4 = separate output, producer store with READY/FREE arrive-sync handoffs.
+// 5 = one consumer issuer reuses a 16 KiB buffer for the two N64 halves.
 template <int Chunks, int Stages, int OutputMode = 0>
 struct KStageConfig {
   static_assert(Chunks == 1 || Chunks == 2);
@@ -28,6 +29,7 @@ struct KStageConfig {
   using Mma = decltype(make_tiled_mma(SM90_64x128x32_F32E4M3E4M3_SS_TN<>{},
       cute::Layout<Shape<_2, _1, _1>>{}));
   using Pipeline = cutlass::PipelineTmaAsync<Stages>;
+  static constexpr int OutputElements = 128 * (OutputMode == 5 ? 64 : 128);
   struct InputStorage {
     alignas(1024) Fp8 x[cosize_v<Layout>];
     alignas(1024) Fp8 w[cosize_v<Layout>];
@@ -37,7 +39,7 @@ struct KStageConfig {
   };
   struct SeparateStorage : InputStorage {
     // Zero swizzle base phase, matching the position-independent OutputLayout.
-    alignas(1024) Bf16 output[128 * 128];
+    alignas(1024) Bf16 output[OutputElements];
   };
   using Storage = std::conditional_t<OutputMode == 0, InputStorage, SeparateStorage>;
   static_assert(sizeof(Storage) <= 227 * 1024);
@@ -242,6 +244,32 @@ __global__ __launch_bounds__(384) void gemm_kstage(
             next_full = pipe.consumer_try_wait(state, k + Chunks >= nk);
           }
         }
+        if constexpr (OutputMode == 5) {
+#pragma unroll
+          for (int output_half = 0; output_half < 2; ++output_half) {
+            // Reuse the same N64 buffer only after the previous TMA source read.
+            // The final (right-half) store overlaps the next GEMM.
+            if (store_issuer) tma_store_wait<0>();
+            output_sync<256>();
+#pragma unroll
+            for (int i = 0; i < size(acc); i += 2) {
+              int row = get<0>(coord(i)), col = get<1>(coord(i));
+              if (col / 64 == output_half) {
+                int offset = typename C::OutputLayout{}(row, col % 64);
+                *reinterpret_cast<__nv_bfloat162*>(output + offset) =
+                    __floats2bfloat162_rn(acc(i), acc(i + 1));
+              }
+            }
+            tma_store_fence();
+            output_sync<256>();
+            if (store_issuer) {
+              const auto* desc = kind == 0 ? &og : &ou;
+              SM90_TMA_STORE_2D::copy(desc, output, tile.n * 128 + output_half * 64, tile.m * 128);
+              tma_store_arrive();
+            }
+          }
+          continue;
+        }
         if constexpr (OutputMode == 0) {
           output_sync();
         } else if constexpr (OutputMode == 4) {
@@ -343,6 +371,8 @@ extern "C" int gemm_kstage_run(const GemmKStageArgs* a, int variant, cudaStream_
     case 5: return launch_kstage<2, 2, 2>(*a, stream);
     case 6: return launch_kstage<2, 2, 3>(*a, stream);
     case 7: return launch_kstage<2, 2, 4>(*a, stream);
+    case 8: return launch_kstage<2, 2, 5>(*a, stream);
+    case 9: return launch_kstage<2, 3, 5>(*a, stream);
     default: return cudaErrorInvalidValue;
   }
 }

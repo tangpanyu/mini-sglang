@@ -52,6 +52,8 @@ def main():
                 "k256_s2_alias_producer": (2, 2, 0), "k256_s2_consumer_immediate": (2, 2, 1),
                 "k256_s2_consumer_deferred_one": (2, 2, 2), "k256_s2_consumer_deferred_two": (2, 2, 3),
                 "k256_s2_producer_handoff": (2, 2, 4),
+                "k256_s2_consumer_half_output": (2, 2, 5),
+                "k256_s3_consumer_half_output": (2, 3, 5),
             }[label]
             assert a.name() == "gemm_kstage"
             region = next(r for r in patch["kernels"] if (r["chunks"], r["stages"], r.get("output_mode", 0)) == (chunks, stages, mode))
