@@ -1,5 +1,7 @@
 # 来源与对照口径
 
+`gemm_kstage.cu` 是从本目录 v10 顺序 G/U GEMM 和提前 full 查询方式整理的独立诊断。M128、K128/S5、K128/S6 与 K256/S3 共用模板；K256 由两套 K128 TMA 副本组成，每个 K128 独立 scale 累加。CUTLASS/CuTe 版本同下文固定 commit。BF16 输出使用 CuTe 的 128B swizzle 布局和 SM90 TMA store 包装，每个写者做 proxy fence，288 个参与线程通过 named barrier 交接，生产者等待 TMA source read 后允许复用输入 shared。此实现不是从 DeepGEMM 移植输出流水线。`patch_kstage_sass.py` 为记录 SHA 的构建将 Q4 放到 scale FMUL 前；保留 QGMMA 顺序，奇数 K128 尾块特化不改。K256/up 第一半块额外把 VIADD 的 stall 1 改为 5，以保留其结果到下一条 R2UR 的固定延迟；其余控制位不变，补丁清单逐项记录。
+
 `ffn_v10_waves.cuh` 从本目录 v10 的 gate/up 顺序、FP8 scale promotion 和 CuTe TMA 流水线整理而来，只用于无后处理诊断。`--v10-block-m 128/256` 使用同一循环骨架，两个计算 WG 各做一波/两波 M=64 的 WGMMA，所有 wave 共用每线程 64 个 `part`，另保留 64/128 个 FP32 长期累计结果。四 stage、提前 full 查询；只有最后一个 wave 完成后才释放输入 stage。G/U 不同时保留，数值校验使用可选 debug 输出。此方案参考 DeepGEMM `5081f85` 的 M-wave 划分，但未移植其调度器或 epilogue。`patch_v10_scale_sass.py --wave-m` 只接受记录过 SHA 的构建，保持全部 QGMMA 的 K 顺序，M256 第二波将 Q2/Q3/Q4 整段移到 scale FMUL 前；第一波原已提前发出，无需修改。补丁与原二进制、行号映射均保留于 builds。
 
 `ffn_ablation.cu` 的 `FFN_DEEPGEMM_SCALE_ORDER` 诊断开关参考 DeepGEMM `5081f85` 的 `sm90_fp8_gemm_1d2d.cuh`：先读权重 scale，等待 full barrier 后读输入 scale，再提交四条 WGMMA。`load_scale_shared` 沿用其 `ld.shared.f32` 内联 PTX 写法。上游 MIT 许可证保存在 `licenses/DeepGEMM.txt`；该选项只作用于 v10，最终指令位置以各构建 SASS 为准。

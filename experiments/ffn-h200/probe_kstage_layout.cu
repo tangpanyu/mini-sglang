@@ -1,0 +1,45 @@
+// CPU-only ownership/address check; it does not execute an SM90 kernel.
+#include "gemm_kstage.cu"
+#include <cassert>
+#include <cstdio>
+#include <vector>
+
+template <int Chunks, int Stages> void check_layout() {
+  using C = KStageConfig<Chunks, Stages>;
+  typename C::Layout layout;
+  std::vector<int> seen(cosize_v<typename C::Layout>);
+  for (int s = 0; s < Stages * Chunks; ++s)
+    for (int m = 0; m < 128; ++m)
+      for (int k = 0; k < 128; ++k) {
+        int off = layout(m, k, s);
+        assert(off >= s * 16384 && off < (s + 1) * 16384);
+        assert(++seen.at(off) == 1);
+      }
+  std::vector<int> outputs(128 * 128), owned(128 * 128);
+  typename C::Mma mma;
+  for (int tid = 0; tid < 256; ++tid) {
+    auto thr = mma.get_slice(tid);
+    auto coord = thr.partition_C(make_identity_tensor(Shape<_128, _128>{}));
+    for (int i = 0; i < size(coord); i += 2) {
+      int r = get<0>(coord(i)), c = get<1>(coord(i));
+      assert(get<0>(coord(i + 1)) == r && get<1>(coord(i + 1)) == c + 1);
+      int off = (c / 64) * 8192 + typename C::OutputLayout{}(r, c % 64);
+      // Independent TMA 128B contract: XOR the 16-byte bank group with row%8.
+      int expected = (c / 64) * 8192 + r * 64 + ((c % 64) ^ ((r % 8) * 8));
+      assert(off == expected);
+      assert(off % 2 == 0);
+      for (int j = 0; j < 2; ++j) {
+        assert(++outputs.at(off + j) == 1);
+        assert(++owned.at(r * 128 + c + j) == 1);
+      }
+    }
+  }
+  for (int n : outputs) assert(n == 1);
+  std::printf("PASS chunks=%d stages=%d smem=%zu bytes input_slots=%d output_bytes=32768\n",
+      Chunks, Stages, sizeof(typename C::Storage), Chunks * Stages);
+}
+int main() {
+  check_layout<1, 5>();
+  check_layout<1, 6>();
+  check_layout<2, 3>();
+}

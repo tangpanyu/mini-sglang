@@ -1,0 +1,160 @@
+"""Matched pure GEMM BF16 TMA-output controls, bounded validation and timing."""
+import argparse
+import ctypes as C
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import torch
+from bench import Kernels, check, inputs, metrics, ptr, reference, timing
+
+BUILD = Path(os.environ.get("GEMM_KSTAGE_BUILD", "/kstage-build"))
+LABELS = ("k128_s5_tma", "k128_s6_tma", "k256_s3_tma")
+
+
+class Args(C.Structure):
+    _fields_ = [(n, C.c_void_p) for n in
+                ("x", "wg", "wu", "sx", "sg", "su", "sx_transposed", "gate", "up")] + \
+               [(n, C.c_int) for n in ("m", "d", "n")]
+
+
+class Engine:
+    def __init__(self, name="libgemm_kstage.so"):
+        self.lib = C.CDLL(str(BUILD/name))
+        self.lib.gemm_kstage_run.argtypes = [C.POINTER(Args), C.c_int, C.c_void_p]
+        self.lib.gemm_kstage_run.restype = C.c_int
+
+    def run(self, tensors, scratch, output, variant):
+        x, w = tensors[:2]
+        args = Args(*map(ptr, (*tensors, scratch, *output)), x.shape[0], x.shape[1], w.shape[0])
+        check(self.lib.gemm_kstage_run(C.byref(args), variant, torch.cuda.current_stream().cuda_stream))
+
+
+def allocate(shape):
+    m, d, n = shape
+    scratch = torch.empty((d//128, (m+3)//4*4), device="cuda", dtype=torch.float32)
+    guards = [torch.full((m*n + 256,), -1234, device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+    output = [g[128:-128].view(m, n) for g in guards]
+    return scratch, output, guards
+
+
+def validate(engine, original, old, shape, seed, graph=False, zero=False):
+    tensors, _, _ = inputs(*shape, seed=seed, zero=zero)
+    m, _, n = shape
+    scratch, output, guards = allocate(shape)
+    debug = [torch.empty((m, n), device="cuda") for _ in range(2)]
+    q = torch.full((m, n), 0x55, device="cuda", dtype=torch.uint8)
+    scale = torch.full((m, n//128), -1234., device="cuda")
+    def reference_old():
+        old.fused(tensors, q.view(torch.float8_e4m3fn), scale, 10, [*debug, None])
+    reference_old()
+    torch.cuda.synchronize()
+    expected = [x.to(torch.bfloat16) for x in debug]
+    checks = []
+    for v, name in enumerate(LABELS):
+        for e, schedule in ((original, "compiler"), (engine, "interleaved")):
+            for x in output:
+                x.fill_(float("nan"))
+            e.run(tensors, scratch, output, v)
+            torch.cuda.synchronize()
+            comparisons = [metrics(a, b) for a, b in zip(output, expected)]
+            assert all(torch.equal(a, b) for a, b in zip(output, expected)), (shape, name, schedule, comparisons)
+            assert all((g[:128] == -1234).all() and (g[-128:] == -1234).all() for g in guards)
+            checks.append({"variant": name, "schedule": schedule, "bf16_bitwise": True, "guard_untouched": True})
+        if graph:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                engine.run(tensors, scratch, output, v)
+            for s in tensors[3:]:
+                saved = s.clone()
+                s.mul_(1.125)
+                g.replay()
+                reference_old()
+                torch.cuda.synchronize()
+                assert all(torch.equal(a, b.to(torch.bfloat16)) for a, b in zip(output, debug))
+                s.copy_(saved)
+            reference_old()
+            torch.cuda.synchronize()
+    result = {"shape": shape, "seed": seed, "zero": zero, "checks": checks, "graph_scale_mutations": graph}
+    if m <= 300 and shape[1] <= 512:
+        ref = reference(tensors)
+        result["independent_reference"] = [metrics(a, b) for a, b in zip(expected, ref[:2])]
+        assert all(x["finite"] and x["nrmse"] < .004 for x in result["independent_reference"])
+    assert (q == 0x55).all() and (scale == -1234).all()
+    print("CHECK", shape, "PASS", flush=True)
+    return result
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--mode", required=True, choices=("sanity", "bench", "profile"))
+    p.add_argument("--out", required=True, type=Path)
+    args = p.parse_args()
+    args.out.mkdir(exist_ok=True, parents=True)
+    engine, original = Engine(), Engine("libgemm_kstage_original.so")
+    old = Kernels(str(BUILD/"libffn_m128s5.so"))
+    result = {"mode": args.mode, "device": str(torch.cuda.get_device_properties()),
+                  "sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in BUILD.glob("*.so")}}
+    if args.mode == "sanity":
+        result["checks"] = [validate(engine, original, old, shape, 713, graph=True) for shape in
+                            ((17, 128, 128), (129, 384, 256), (129, 512, 256), (129, 32896, 128))]
+    else:
+        if args.mode == "bench":
+            result["checks"] = [validate(engine, original, old, shape, seed, graph=shape[0] < 300, zero=z)
+                                for shape, seed, z in [((257, 512, 256), 29, False),
+                                                      ((17, 256, 128), 19, True),
+                                                      ((2048, 4096, 12288), 1147, False)]]
+        shape = (2048, 4096, 12288)
+        tensors, w, sw = inputs(*shape)
+        scratch, output, guards = allocate(shape)
+        q = torch.empty((shape[0], shape[2]), device="cuda", dtype=torch.float8_e4m3fn)
+        scale = torch.empty((shape[0], shape[2]//128), device="cuda")
+        funcs = {name: (lambda v=v: engine.run(tensors, scratch, output, v)) for v, name in enumerate(LABELS)}
+        funcs["v10_k128_s5_no_output"] = lambda: old.fused(tensors, q, scale, 10)
+        # The runner makes NVCC version queries work but rejects compilation.
+        # An optional cache miss cannot silently spend GPU time compiling.
+        try:
+            import deep_gemm
+            gu = torch.empty((shape[0], 2*shape[2]), device="cuda", dtype=torch.bfloat16)
+            def dg():
+                deep_gemm.fp8_gemm_nt((tensors[0], tensors[3]), (w, sw), gu)
+            dg()
+            funcs[LABELS[-1]]()
+            torch.cuda.synchronize()
+            result["deepgemm_reference"] = [metrics(output[0], gu[:, :shape[2]]), metrics(output[1], gu[:, shape[2]:])]
+            assert all(x["finite"] and x["nrmse"] < .02 for x in result["deepgemm_reference"])
+            funcs["deepgemm_bf16_output"] = dg
+        except RuntimeError as exc:
+            if "NVCC compilation failed" not in str(exc):
+                raise
+            result["deepgemm_skipped"] = "Cached kernel unavailable; GPU compilation disabled: " + str(exc)
+        result["shape"] = shape
+        result["scope"] = "Input-scale preparation + GEMM; new controls and DeepGEMM write BF16 G/U, old v10 writes no output"
+        if args.mode == "bench":
+            result["timing"] = timing(funcs, rounds=9, samples=20, repeats=8)
+            print("TIMING", {n: r["median_us"] for n, r in result["timing"].items()}, flush=True)
+        else:
+            for fn in funcs.values():
+                for _ in range(3):
+                    fn()
+            torch.cuda.synchronize()
+            result["action_order"] = list(funcs) + list(reversed(funcs))
+            torch.cuda.profiler.start()
+            try:
+                for i, name in enumerate(result["action_order"]):
+                    torch.cuda.nvtx.range_push(f"kstage_{i}_{name}")
+                    funcs[name]()
+                    torch.cuda.synchronize()
+                    torch.cuda.nvtx.range_pop()
+            finally:
+                torch.cuda.profiler.stop()
+    result["clock_after"] = subprocess.check_output(["nvidia-smi", "--query-gpu=clocks.sm,clocks.mem,power.draw,temperature.gpu", "--format=csv"], text=True)
+    result["status"] = "pass"
+    (args.out/f"{args.mode}.json").write_text(json.dumps(result, indent=2) + "\n")
+    print("PASS", args.mode, flush=True)
+
+
+if __name__ == "__main__":
+    main()

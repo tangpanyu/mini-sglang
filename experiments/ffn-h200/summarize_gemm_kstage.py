@@ -1,0 +1,83 @@
+"""Read matched K-stage NCU actions; verify actual instructions and work."""
+import argparse
+import hashlib
+import json
+import re
+import statistics
+from pathlib import Path
+
+import ncu_report
+from summarize_v10_scale_sass import METRICS, STALLS, sample_rows
+
+
+def normalize(s):
+    # NCU renders the group suffix as R24.gsb0; cuobjdump uses R24, gsb0.
+    s = s.replace(".gsb", ",gsb").replace(".reuse", "")
+    return re.sub(r"\s+", "", s).rstrip(";")
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("report", type=Path)
+    args = p.parse_args()
+    directory = args.report.parent
+    order = json.loads((directory/"profile.json").read_text())["action_order"]
+    patch = json.loads((directory/"patch.json").read_text())
+    source_hash = hashlib.sha256((directory/"gemm_kstage.cu").read_bytes()).hexdigest()
+    report = ncu_report.load_report(str(args.report)).range_by_idx(0)
+    assert report.num_actions() == len(order)
+    rows = []
+    for i, label in enumerate(order):
+        a = report.action_by_idx(i)
+        metric = a.metric_by_name("smsp__pcsamp_sample_count")
+        ids = metric.correlation_ids()
+        base = min(ids.as_uint64(j) for j in range(metric.num_instances()))
+        assert "LDC R1" in a.sass_by_pc(base)
+        values = {n: a.metric_by_name(n).value() for n in METRICS if a.metric_by_name(n) is not None}
+        op = a.metric_by_name("sass__inst_executed_per_opcode_with_modifier_all")
+        names = op.correlation_ids()
+        all_ops = {str(names.value(j)): op.value(j) for j in range(op.num_instances())}
+        counts = {prefix: sum(v for k, v in all_ops.items() if k.startswith(prefix)) for prefix in
+                  ("QGMMA", "FFMA", "FMUL", "LDS", "STS", "STG", "LDL", "STL", "R2UR",
+                   "WARPGROUP.DEPBAR", "SYNCS.PHASECHK", "SYNCS.ARRIVE", "UTMALDG", "UTMASTG")}
+        samples = {}
+        for reason in STALLS:
+            samples[reason] = sample_rows(a, "smsp__pcsamp_warps_issue_stalled_" + reason + "_not_issued", base)
+        source = {n: {"sha256": hashlib.sha256(t.encode()).hexdigest(), "bytes": len(t.encode())}
+                  for n, t in a.source_files().items() if n.endswith(("gemm_kstage.cu", "ffn_ablation.cu", "sm90_fp8_gemm_1d2d.cuh"))}
+        moved = []
+        if label.startswith(("k128_", "k256_")):
+            chunks, stages = {"k128_s5_tma": (1, 5), "k128_s6_tma": (1, 6), "k256_s3_tma": (2, 3)}[label]
+            assert a.name() == "gemm_kstage"
+            region = next(r for r in patch["kernels"] if (r["chunks"], r["stages"]) == (chunks, stages))
+            for inst in region["instructions"]:
+                actual = a.sass_by_pc(base + int(inst["to_pc"], 16)).strip()
+                assert normalize(actual) == normalize(inst["sass"]), (label, inst, actual)
+                moved.append({"pc": inst["to_pc"], "sass": actual})
+            assert any(n.endswith("gemm_kstage.cu") and r["sha256"] == source_hash for n, r in source.items())
+            assert counts["STG"] == counts["LDL"] == counts["STL"] == 0
+            assert counts["UTMASTG"] > 0
+        rows.append({"action": i, "variant": label, "kernel": a.name(), "base": hex(base), "metrics": values,
+                         "opcode_counts": counts, "all_opcode_counts": all_ops, "source": source,
+                         "moved_sass": moved, "samples": samples,
+                         "sample_totals": {k: sum(r["samples"] for r in v) for k, v in samples.items()}})
+        print(i, label, "us", values["gpu__time_duration.sum"]/1000,
+              "tensor_elapsed", values["sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed"])
+    controls = [r for r in rows if r["variant"].startswith(("k128_", "k256_"))]
+    for key in ("QGMMA", "FFMA", "FMUL", "WARPGROUP.DEPBAR", "UTMALDG", "UTMASTG"):
+        assert len({r["opcode_counts"][key] for r in controls}) == 1, key
+    aggregate = {}
+    for label in dict.fromkeys(order):
+        selected = [r for r in rows if r["variant"] == label]
+        aggregate[label] = {
+            "metrics": {key: statistics.mean(r["metrics"][key] for r in selected) for key in selected[0]["metrics"]},
+            "opcode_counts": {key: statistics.mean(r["opcode_counts"][key] for r in selected) for key in selected[0]["opcode_counts"]},
+            "sample_totals": {key: statistics.mean(r["sample_totals"][key] for r in selected) for key in selected[0]["sample_totals"]}}
+    (directory/"ncu-analysis.json").write_text(json.dumps({
+        "report": args.report.name, "actions": rows, "aggregate": aggregate,
+        "captured_sass_and_source_verified": True, "real_output_tma_verified": True,
+        "equal_control_arithmetic_and_tma_counts": True, "clock_control": "none"}, indent=2)+"\n")
+
+
+if __name__ == "__main__":
+    main()

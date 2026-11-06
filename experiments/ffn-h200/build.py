@@ -17,7 +17,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--name", required=True)
     p.add_argument("--cutlass", type=Path, default=Path("/home/tpy/reps/cutlass"))
-    p.add_argument("--target", choices=["ffn", "ffn_ablation", "cutlass_baseline"], default="ffn")
+    p.add_argument("--target", choices=["ffn", "ffn_ablation", "cutlass_baseline", "gemm_kstage"], default="ffn")
     p.add_argument("--early-barrier-query", action="store_true",
                    help="Enable the diagnostic v10 consumer query/promotion overlap")
     p.add_argument("--deepgemm-scale-order", action="store_true",

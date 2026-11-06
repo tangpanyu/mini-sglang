@@ -1,0 +1,124 @@
+"""Serial, bounded H200 K-stage experiment with persisted reports and budget."""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import modal
+import modal_run as base
+
+BUILD = os.environ.get("GEMM_KSTAGE_PACKAGE", "ffn-gemm-k128-k256-tma-interleaved-v3")
+PACKAGE = base.ART/"builds"/BUILD
+OLD = base.ART/"builds/ffn-v10-early-barrier-query-stage5-interleaved-v1"
+image = base.image
+if modal.is_local():
+    manifest = json.loads((PACKAGE/"patch.json").read_text())
+    assert hashlib.sha256((PACKAGE/"libgemm_kstage.so").read_bytes()).hexdigest() == manifest["result_sha256"]
+    assert hashlib.sha256((PACKAGE/"libgemm_kstage_original.so").read_bytes()).hexdigest() == manifest["source_sha256"]
+    old_manifest = json.loads((OLD/"patch.json").read_text())
+    assert hashlib.sha256((OLD/"libffn_interleaved.so").read_bytes()).hexdigest() == old_manifest["result_sha256"]
+    image = image.add_local_dir(PACKAGE, "/kstage-build", ignore=["*.sass", "*.txt"])
+    image = image.add_local_file(OLD/"libffn_interleaved.so", "/kstage-build/libffn_m128s5.so")
+    image = image.add_local_dir(PACKAGE, manifest["source_compile_path"], ignore=["*.so", "*.sass", "*.txt"])
+    image = image.add_local_dir(OLD, str(Path(old_manifest["source"]).parent), ignore=["*.so", "*.sass", "*.txt"])
+
+
+@base.app.function(image=image, gpu="H200", cpu=2, memory=8192, timeout=240,
+                   retries=0, max_containers=1, scaledown_window=2,
+                   volumes={"/cache": base.cache})
+def run_gemm_kstage_gpu(label):
+    start = time.monotonic()
+    out = Path("/cache/gemm-kstage")/label
+    out.mkdir(parents=True, exist_ok=False)
+    # Preserve compiler signature for cache lookup, but reject an actual JIT.
+    compiler = Path("/tmp/kstage-cache-only-nvcc")
+    compiler.write_text('#!/bin/sh\nif [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then\n  exec /usr/local/cuda/bin/nvcc --version\nfi\necho "GPU JIT compilation disabled for this experiment" >&2\nexit 97\n')
+    compiler.chmod(0o755)
+    env = dict(os.environ, DG_JIT_NVCC_COMPILER=str(compiler), DG_JIT_USE_NVRTC="0")
+    driver = ["python", "-u", "/experiment/bench_gemm_kstage.py", "--out", str(out), "--mode"]
+    report = "ffn-gemm-k128s5-k128s6-k256s3-tma-vs-v10-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
+    commands = [
+        ("memcheck", [base.SANITIZER, "--tool", "memcheck", "--error-exitcode", "97"] + driver + ["sanity"]),
+        ("bench", driver + ["bench"]),
+        ("ncu", ["/usr/local/cuda/bin/ncu", "--set", "full", "--clock-control", "none",
+                 "--profile-from-start", "off", "--kernel-name", "regex:gemm_kstage|fused_ffn|sm90_fp8_gemm_1d2d",
+                 "--launch-count", "10", "--import-source", "yes", "--source-folders", "/kstage-build,/cache/deepgemm",
+                 "--force-overwrite", "-o", str(out/report)] + driver + ["profile"]),
+    ]
+    results, rc = [], 0
+    for name, command in commands:
+        remaining = 210 - (time.monotonic() - start)
+        if remaining <= 1:
+            rc = 124
+            break
+        with (out/f"{name}.log").open("w") as log:
+            try:
+                rc = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                    timeout=remaining).returncode
+            except subprocess.TimeoutExpired:
+                rc = 124
+                log.write("\nBounded subprocess timeout\n")
+        results.append({"name": name, "command": command, "returncode": rc})
+        print(name, "returncode", rc, (out/f"{name}.log").read_text()[-5000:], flush=True)
+        base.cache.commit()
+        if rc:
+            break
+    result = {"returncode": rc, "seconds": time.monotonic()-start, "commands": results, "remote_dir": str(out)}
+    (out/"result.json").write_text(json.dumps(result, indent=2)+"\n")
+    files = {p.name: {"size": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+             for p in out.iterdir() if p.is_file()}
+    (out/"files.json").write_text(json.dumps(files, indent=2)+"\n")
+    base.cache.commit()
+    return dict(result, files=files)
+
+
+@base.app.local_entrypoint()
+def gemm_kstage_main(label: str, volume_http_proxy: bool = False):
+    assert re.fullmatch(r"[a-z0-9-]+", label)
+    out = base.ART/"evidence"/label
+    out.mkdir(exist_ok=False)
+    for name in ("gemm_kstage.cu", "gemm_kstage.h", "patch_kstage_sass.py", "bench_gemm_kstage.py",
+                 "modal_gemm_kstage.py", "probe_kstage_layout.cu", "bench.py"):
+        shutil.copy2(base.HERE/name, out/name)
+    shutil.copy2(PACKAGE/"patch.json", out/"patch.json")
+    ledger_path = base.ART/"budget-ledger.json"
+    ledger = json.loads(ledger_path.read_text())
+    held = sum(c.get("settled_held_usd", c.get("held_usd", c["reserved_usd"])) for c in ledger["calls"])
+    assert held + .40 <= ledger["ceiling_usd"] <= 28
+    row = {"label": label, "app_id": base.app.app_id, "build": BUILD, "reserved_usd": .40,
+               "timeout_seconds": 240, "mode": "k256-two-k128-tma-bf16-output-controls-full-ncu"}
+    ledger["calls"].append(row)
+    ledger["all_apps_stopped"] = False
+    ledger_path.write_text(json.dumps(ledger, indent=2)+"\n")
+    call = run_gemm_kstage_gpu.spawn(label)
+    (out/"call.json").write_text(json.dumps({"call_id": call.object_id, "app_id": base.app.app_id}, indent=2)+"\n")
+    result = call.get(timeout=270)
+    (out/"remote-result.json").write_text(json.dumps(result, indent=2)+"\n")
+    row.update(seconds=result["seconds"], returncode=result["returncode"],
+               held_usd=min(.40, (result["seconds"]+30)*.001305166666666667+.01))
+    ledger_path.write_text(json.dumps(ledger, indent=2)+"\n")
+    if volume_http_proxy:
+        from modal._utils import http_utils
+        factory = http_utils._http_client_with_tls
+        def session_with_proxy(timeout):
+            session = factory(45)
+            session._trust_env = True
+            return session
+        http_utils._http_client_with_tls = session_with_proxy
+        registry = http_utils.ClientSessionRegistry
+        if registry._client_session_active:
+            from aiohttp import ClientTimeout
+            registry._client_session._trust_env = True
+            registry._client_session._timeout = ClientTimeout(total=45)
+    for name, meta in result["files"].items():
+        with (out/name).open("wb") as f:
+            for chunk in base.cache.read_file(f"gemm-kstage/{label}/{name}"):
+                f.write(chunk)
+        assert hashlib.sha256((out/name).read_bytes()).hexdigest() == meta["sha256"], name
+    print("RESULT", result["returncode"], "seconds", result["seconds"], "downloaded_files", len(result["files"]))
+    if result["returncode"]:
+        raise RuntimeError("Experiment failed; logs and partial artifacts preserved")
