@@ -99,7 +99,8 @@ def main():
     args.out.mkdir(exist_ok=True, parents=True)
     engine, original = Engine(), Engine("libgemm_kstage_original.so")
     old = Kernels(str(BUILD/"libffn_m128s5.so"))
-    variants = range(2, 8) if args.suite == "output-overlap" else range(3)
+    # Retire the two-issuer candidate (6); keep its ID/label for archived reports.
+    variants = (2, 3, 4, 5, 7) if args.suite == "output-overlap" else range(3)
     result = {"mode": args.mode, "device": str(torch.cuda.get_device_properties()),
                   "sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in BUILD.glob("*.so")}}
     result["suite"] = args.suite

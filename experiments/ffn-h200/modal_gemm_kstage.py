@@ -42,7 +42,7 @@ def run_gemm_kstage_gpu(label, suite):
     driver = ["python", "-u", "/experiment/bench_gemm_kstage.py", "--out", str(out), "--suite", suite, "--mode"]
     report = "ffn-gemm-k128s5-k128s6-k256s3-tma-vs-v10-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
     if suite == "output-overlap":
-        report = "ffn-gemm-k256-output-producer-vs-consumer-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
+        report = "ffn-gemm-k256-output-producer-vs-consumer-single-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
     commands = [
         ("memcheck", [base.SANITIZER, "--tool", "memcheck", "--error-exitcode", "97"] + driver + ["sanity"]),
         *([("synccheck", [base.SANITIZER, "--tool", "synccheck", "--error-exitcode", "97"] + driver + ["sync"])]
@@ -50,7 +50,7 @@ def run_gemm_kstage_gpu(label, suite):
         ("bench", driver + ["bench"]),
         ("ncu", ["/usr/local/cuda/bin/ncu", "--set", "full", "--clock-control", "none",
                  "--profile-from-start", "off", "--kernel-name", "regex:gemm_kstage|fused_ffn|sm90_fp8_gemm_1d2d",
-                 "--launch-count", "14" if suite == "output-overlap" else "10", "--import-source", "yes", "--source-folders", "/kstage-build,/cache/deepgemm",
+                 "--launch-count", "12" if suite == "output-overlap" else "10", "--import-source", "yes", "--source-folders", "/kstage-build,/cache/deepgemm",
                  "--force-overwrite", "-o", str(out/report)] + driver + ["profile"]),
     ]
     results, rc = [], 0
