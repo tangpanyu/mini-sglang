@@ -18,6 +18,7 @@ using Bf16 = cutlass::bfloat16_t;
 // 5 = one consumer issuer reuses a 16 KiB buffer for the two N64 halves.
 // 6 = warp 9 stores WG0 then WG1 through one 16 KiB slot using mbarriers.
 // 8 = same protocol, explicitly broadcast the WG index within each warp.
+// 9 = mode 8 with a private weight-scale cache and named barrier per math WG.
 // Mode 7 was an experimental named-barrier control, withdrawn after racecheck.
 template <int Chunks, int Stages, int OutputMode = 0>
 struct KStageConfig {
@@ -32,7 +33,9 @@ struct KStageConfig {
   using Mma = decltype(make_tiled_mma(SM90_64x128x32_F32E4M3E4M3_SS_TN<>{},
       cute::Layout<Shape<_2, _1, _1>>{}));
   using Pipeline = cutlass::PipelineTmaAsync<Stages>;
-  static constexpr bool WgOutput = OutputMode == 6 || OutputMode == 8;
+  static constexpr bool WgScales = OutputMode == 9;
+  static constexpr bool WgOutput = OutputMode == 6 || OutputMode == 8 || WgScales;
+  static constexpr int ScaleCopies = WgScales ? 2 : 1;
   using WgOutputLayout = decltype(as_position_independent_swizzle_layout(
       tile_to_shape(GMMA::Layout_K_SW128_Atom<Bf16>{}, Shape<_64, _64>{})));
   static constexpr int OutputElements = 128 * (OutputMode == 5 || WgOutput ? 64 : 128);
@@ -40,7 +43,7 @@ struct KStageConfig {
     alignas(1024) Fp8 x[cosize_v<Layout>];
     alignas(1024) Fp8 w[cosize_v<Layout>];
     alignas(128) float sx[Chunks * Stages][128];
-    float sg[256], su[256];
+    float sg[ScaleCopies * 256], su[ScaleCopies * 256];
     typename Pipeline::SharedStorage pipeline;
   };
   struct SeparateStorage : InputStorage {
@@ -60,7 +63,8 @@ struct KStageConfig {
 // Output participants execute different producer/consumer code paths, so use
 // barrier.sync/arrive, NOT bar.sync/arrive (the .aligned shorthand).
 // Default: 256 math threads + producer's first warp. Hardware IDs 9/10 are
-// READY/FREE; CUTLASS's user barrier 0 uses hardware ID 8 for weight scales.
+// READY/FREE; shared weight scales use CUTLASS user barrier 0 (hardware 8).
+// Mode 9 has no named output barriers: hardware 8/9 belong to WG0/WG1 scales.
 template <int Threads = 288, int Id = 9>
 __device__ __forceinline__ void output_sync() {
   asm volatile("barrier.sync %0, %1;" :: "n"(Id), "n"(Threads) : "memory");
@@ -94,7 +98,7 @@ __global__ __launch_bounds__(384) void gemm_kstage(
   extern __shared__ __align__(1024) unsigned char buffer[];
   auto& sm = *reinterpret_cast<typename C::Storage*>(buffer);
   int wg = threadIdx.x / 128;
-  if constexpr (OutputMode == 8) wg = __shfl_sync(0xffffffff, wg, 0);
+  if constexpr (OutputMode == 8 || C::WgScales) wg = __shfl_sync(0xffffffff, wg, 0);
   bool elected = elect_one_sync();
   bool leader = threadIdx.x % 128 < 32 && elected;
   typename Pipeline::Params pp{};
@@ -245,6 +249,8 @@ __global__ __launch_bounds__(384) void gemm_kstage(
     typename Pipeline::PipelineState state;
     bool output_pending = false;
     uint32_t grant_phase = 0;
+    float* sg = sm.sg + (C::WgScales ? wg * 256 : 0);
+    float* su = sm.su + (C::WgScales ? wg * 256 : 0);
     for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
       auto tile = tile_coord<true>(task, mm, nn);
 #pragma unroll
@@ -253,13 +259,29 @@ __global__ __launch_bounds__(384) void gemm_kstage(
         cutlass::ConsumerToken next_full{cutlass::BarrierStatus::WaitAgain};
         for (int k = 0; k < nk; k += Chunks) {
           if ((kind == 0 || nk > 256) && k % 256 == 0) {
-            cutlass::arch::NamedBarrier::sync(256, 0);
-            int i = k + threadIdx.x;
-            if (i < nk) {
-              sm.sg[threadIdx.x] = a.sg[size_t(tile.n) * nk + i];
-              sm.su[threadIdx.x] = a.su[size_t(tile.n) * nk + i];
+            if constexpr (C::WgScales) {
+              // Protect only this WG's old readers before reusing its cache.
+              // B data remains shared; each WG duplicates the small B scales.
+              cutlass::arch::NamedBarrier::sync(128, wg);
+              int lane = threadIdx.x % 128;
+#pragma unroll
+              for (int offset = 0; offset < 256; offset += 128) {
+                int i = k + lane + offset;
+                if (i < nk) {
+                  sg[lane + offset] = a.sg[size_t(tile.n) * nk + i];
+                  su[lane + offset] = a.su[size_t(tile.n) * nk + i];
+                }
+              }
+              cutlass::arch::NamedBarrier::sync(128, wg);
+            } else {
+              cutlass::arch::NamedBarrier::sync(256, 0);
+              int i = k + threadIdx.x;
+              if (i < nk) {
+                sg[threadIdx.x] = a.sg[size_t(tile.n) * nk + i];
+                su[threadIdx.x] = a.su[size_t(tile.n) * nk + i];
+              }
+              cutlass::arch::NamedBarrier::sync(256, 0);
             }
-            cutlass::arch::NamedBarrier::sync(256, 0);
           }
           pipe.consumer_wait(state, next_full);
           int slot = state.index() * Chunks;
@@ -275,7 +297,7 @@ __global__ __launch_bounds__(384) void gemm_kstage(
               mma.accumulate_ = GMMA::ScaleOut::One;
             }
             warpgroup_commit_batch();
-            float ws = kind == 0 ? sm.sg[(k + half) % 256] : sm.su[(k + half) % 256];
+            float ws = kind == 0 ? sg[(k + half) % 256] : su[(k + half) % 256];
             float sf0 = sm.sx[slot + half][get<0>(coord(0))] * ws;
             float sf1 = sm.sx[slot + half][get<0>(coord(2))] * ws;
             warpgroup_wait<0>();
@@ -444,6 +466,7 @@ extern "C" int gemm_kstage_run(const GemmKStageArgs* a, int variant, cudaStream_
     case 9: return launch_kstage<2, 3, 5>(*a, stream);
     case 10: return launch_kstage<2, 3, 6>(*a, stream);
     case 12: return launch_kstage<2, 3, 8>(*a, stream);
+    case 13: return launch_kstage<2, 3, 9>(*a, stream);
     default: return cudaErrorInvalidValue;
   }
 }

@@ -6,6 +6,23 @@
 
 template <int Chunks, int Stages, int OutputMode = 0> void check_layout() {
   using C = KStageConfig<Chunks, Stages, OutputMode>;
+  if constexpr (C::WgScales) {
+    // Each WG's 128 threads load two halves of its own 256-element cache.
+    // Check the writer mapping and disjoint cache addresses independently.
+    for (int nk : {1, 3, 32, 129, 256, 257, 513}) {
+      for (int k = 0; k < nk; k += 256) {
+        std::vector<int> writers(512);
+        for (int tid = 0; tid < 256; ++tid)
+          for (int offset : {0, 128}) {
+            int local = tid % 128 + offset;
+            if (k + local < nk) ++writers[tid / 128 * 256 + local];
+          }
+        for (int wg = 0; wg < 2; ++wg)
+          for (int i = 0; i < 256; ++i)
+            assert(writers[wg * 256 + i] == (k + i < nk ? 1 : 0));
+      }
+    }
+  }
   if constexpr (OutputMode != 0) {
     alignas(typename C::Storage) unsigned char bytes[sizeof(typename C::Storage)];
     auto* storage = reinterpret_cast<typename C::Storage*>(bytes);
@@ -78,4 +95,5 @@ int main() {
   check_layout<2, 3, 5>();
   check_layout<2, 3, 6>();
   check_layout<2, 3, 8>();
+  check_layout<2, 3, 9>();
 }

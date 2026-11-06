@@ -47,16 +47,18 @@ def run_gemm_kstage_gpu(label, suite):
         report = "ffn-gemm-k256-half-output-s2-s3-vs-alias-s3-full-output-s2-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
     elif suite == "wg-output":
         report = "ffn-gemm-k256s3-wg-mbarrier-uniform-vs-half-output-vs-alias-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
+    elif suite == "wg-scales":
+        report = "ffn-gemm-k256s3-wg-private-vs-shared-scales-vs-half-output-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
     commands = [
         ("memcheck", [base.SANITIZER, "--tool", "memcheck", "--error-exitcode", "97"] + driver + ["sanity"]),
         *([("synccheck", [base.SANITIZER, "--tool", "synccheck", "--error-exitcode", "97"] + driver + ["sync"])]
           if suite != "stage" else []),
         *([("racecheck", [base.SANITIZER, "--tool", "racecheck", "--error-exitcode", "97"] + driver + ["race"])]
-          if suite == "wg-output" else []),
+          if suite in ("wg-output", "wg-scales") else []),
         ("bench", driver + ["bench"]),
         ("ncu", ["/usr/local/cuda/bin/ncu", "--set", "full", "--clock-control", "none",
                  "--profile-from-start", "off", "--kernel-name", "regex:gemm_kstage|fused_ffn|sm90_fp8_gemm_1d2d",
-                 "--launch-count", "12" if suite == "output-overlap" else "10", "--import-source", "yes", "--source-folders", "/kstage-build,/cache/deepgemm",
+                 "--launch-count", "12" if suite == "output-overlap" else "8" if suite == "wg-scales" else "10", "--import-source", "yes", "--source-folders", "/kstage-build,/cache/deepgemm",
                  "--force-overwrite", "-o", str(out/report)] + driver + ["profile"]),
     ]
     results, rc = [], 0
@@ -70,7 +72,7 @@ def run_gemm_kstage_gpu(label, suite):
                 rc = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
                                     timeout=min(remaining, {"memcheck": 45, "synccheck": 40,
                                                 "racecheck": 35, "bench": 60, "ncu": 90}.get(name, remaining))
-                                    if suite == "wg-output" else remaining).returncode
+                                    if suite in ("wg-output", "wg-scales") else remaining).returncode
             except subprocess.TimeoutExpired:
                 rc = 124
                 log.write("\nBounded subprocess timeout\n")
@@ -91,7 +93,7 @@ def run_gemm_kstage_gpu(label, suite):
 @base.app.local_entrypoint()
 def gemm_kstage_main(label: str, volume_http_proxy: bool = False, suite: str = "stage"):
     assert re.fullmatch(r"[a-z0-9-]+", label)
-    assert suite in ("stage", "output-overlap", "half-output", "wg-output")
+    assert suite in ("stage", "output-overlap", "half-output", "wg-output", "wg-scales")
     out = base.ART/"evidence"/label
     out.mkdir(exist_ok=False)
     for name in ("gemm_kstage.cu", "gemm_kstage.h", "patch_kstage_sass.py", "bench_gemm_kstage.py",

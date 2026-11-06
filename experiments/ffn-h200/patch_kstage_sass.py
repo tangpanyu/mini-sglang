@@ -85,6 +85,12 @@ REVISIONS["d72f138b6cfa7fb3a904326869f8d41921ea61e438c0119320010957f8c58220"] = 
     **REVISIONS["be416cf6af9a07152b7f7e7620359a494af1b1ba7bbe32a82c82a9e881731588"],
     (2, 3, 8): [(0x1a80, 5), (0x2160, 3), (0x3960, 3)],
 }
+# Per-WG weight-scale caches. All previous 24 full/tail kernels are unchanged.
+# First G/U waves already issue Q4 before scale use; reorder each second wave.
+REVISIONS["a8e5537f16a543fd472574a231e3612e09a3898863ceb9cc0bb849610b03e552"] = {
+    **REVISIONS["d72f138b6cfa7fb3a904326869f8d41921ea61e438c0119320010957f8c58220"],
+    (2, 3, 9): [(0x2290, 3), (0x3ac0, 3)],
+}
 
 
 def parse(text):

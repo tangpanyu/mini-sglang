@@ -56,6 +56,7 @@ def main():
                 "k256_s3_consumer_half_output": (2, 3, 5),
                 "k256_s3_wg_mbarrier": (2, 3, 6),
                 "k256_s3_wg_mbarrier_uniform": (2, 3, 8),
+                "k256_s3_wg_mbarrier_private_scales": (2, 3, 9),
             }[label]
             assert a.name() == "gemm_kstage"
             region = next(r for r in patch["kernels"] if (r["chunks"], r["stages"], r.get("output_mode", 0)) == (chunks, stages, mode))
