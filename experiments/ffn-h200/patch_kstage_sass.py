@@ -2,7 +2,7 @@
 
 Only full-K specializations used for timing are patched. Odd-K tail kernels
 remain compiler-generated. Whole instructions move with their controls, except
-one explicit VIADD stall extension preserving its latency to the next R2UR.
+explicit stall extensions preserving descriptor arithmetic latency to R2UR.
 """
 import argparse
 import collections
@@ -27,6 +27,28 @@ REVISIONS = {
         (1, 6): [(0x1310, 3), (0x2c00, 3)],
         (2, 3): [(0x1250, 3), (0x19a0, 3), (0x31e0, 4), (0x3950, 3)],
     },
+    "74c2c32bca3a131cf92a97387b6d9e6663046a232e9563fa657215e91789ead1": {
+        (1, 5, 0): [(0x12f0, 3), (0x2be0, 3)],
+        (1, 6, 0): [(0x1310, 3), (0x2c00, 3)],
+        (2, 3, 0): [(0x1250, 3), (0x19a0, 3), (0x31e0, 4), (0x3950, 3)],
+        (2, 2, 0): [(0x1230, 3), (0x1980, 3), (0x31c0, 4), (0x3930, 3)],
+        # The consumer-store variants already issue Q4 before scale FMUL.
+        (2, 2, 1): [],
+        (2, 2, 2): [],
+        (2, 2, 3): [],
+        (2, 2, 4): [(0x1250, 3), (0x19a0, 3), (0x3310, 5), (0x3a70, 3)],
+    },
+    # Cross-role output barriers use unaligned PTX barrier.sync/arrive.
+    "dbac1c8d1a3bba632be52ba0211fb36f05f1686fb50d5c5a928dd8d6dca26f6d": {
+        (1, 5, 0): [(0x12f0, 3), (0x2be0, 3)],
+        (1, 6, 0): [(0x1310, 3), (0x2c00, 3)],
+        (2, 3, 0): [(0x1250, 3), (0x19a0, 3), (0x31e0, 4), (0x3950, 3)],
+        (2, 2, 0): [(0x1230, 3), (0x1980, 3), (0x31c0, 4), (0x3930, 3)],
+        (2, 2, 1): [],
+        (2, 2, 2): [],
+        (2, 2, 3): [],
+        (2, 2, 4): [(0x1250, 3), (0x19a0, 3), (0x3330, 5), (0x3a90, 3)],
+    },
 }
 
 
@@ -49,9 +71,11 @@ def main():
             sections.extend((m.start(), name, sec) for name, sec in elf_sections(raw, m.start())
                             if name.startswith(".text._Z11gemm_kstage"))
     report, allowed, original_sass = [], set(), []
-    for (chunks, stages), regions in REVISIONS[sha(raw)].items():
+    for config, regions in REVISIONS[sha(raw)].items():
+        chunks, stages, *mode = config
+        signature = f"gemm_kstageILi{chunks}ELi{stages}ELb0" + (f"ELi{mode[0]}" if mode else "")
         matches = [(b, n, s) for b, n, s in sections
-                   if f"gemm_kstageILi{chunks}ELi{stages}ELb0" in n]
+                   if signature in n]
         assert len(matches) == 1
         base, name, sec = matches[0]
         start, size = base + sec[4], sec[5]
@@ -60,6 +84,15 @@ def main():
                                         str(args.source)], text=True)
         original_sass.append(sass)
         ops, mapping, control_edits = parse(sass), [], []
+        if not regions:
+            # Reviewed compiler schedule: every pair of scale FMUL follows Q4
+            # and precedes its wait. Keep all instructions/controls untouched.
+            pairs = [pc for pc, op in ops.items() if op.startswith("FMUL ") and
+                     ops.get(pc + 16, "").startswith("FMUL ")]
+            assert len(pairs) == 4
+            for pc in pairs:
+                q4 = max(p for p, op in ops.items() if p < pc and op.startswith("QGMMA") and "gsb0" in op)
+                assert not any(op.startswith("WARPGROUP.DEPBAR") for p, op in ops.items() if q4 < p < pc)
         moved = {pc + i * 16 for pc, count in regions for i in range(count)}
         for pc, count in regions:
             span = [ops[pc + i * 16] for i in range(count)]
@@ -68,9 +101,12 @@ def main():
             scale_regs = {int(r) for op in span[:2] for r in re.findall(r"\bR(\d+)\b", op)}
             assert scale_regs.isdisjoint(range(24, 88))
             if count == 4:
-                # Reuses R6 after FMUL; preserve that ordering. Q4 reads only
-                # UR20..UR23 and R24..R87, so it can precede all three.
-                assert span[2] == "VIADD R6, R155, UR7"
+                # Reuses R6 after FMUL; preserve that ordering. Q4 reads the
+                # uniform descriptors and R24..R87, so it can precede all three.
+                assert span[2] in ("VIADD R6, R155, UR7", "VIADD R6, R155, UR9")
+            if count == 5:
+                assert span[2] in ("VIADD R4, R154, UR7", "VIADD R4, R154, UR9")
+                assert span[3] == "LOP3.LUT R154, R4.reuse, 0x2, RZ, 0xfc, !PT"
             high = struct.unpack_from("<QQ", raw, start + pc + (count - 1) * 16)[1]
             cc = (high >> 41) & 0x1ffff
             assert (cc >> 11) == 0 and ((cc >> 5) & 7) == 7 and ((cc >> 8) & 7) == 7
@@ -82,8 +118,10 @@ def main():
                 allowed.update(range(start + new_pc, start + new_pc + 16))
                 mapping.append({"from_pc": hex(old_pc), "to_pc": hex(new_pc),
                                     "encoding": encoded.hex(), "sass": ops[old_pc]})
-            if count == 4:
-                assert ops[pc + count*16] == "R2UR UR20, R6"
+            if count in (4, 5):
+                register = "R6" if count == 4 else "R4"
+                descriptor = re.search(r"gdesc\[(UR\d+)\]", span[-1])[1]
+                assert ops[pc + count*16] == f"R2UR {descriptor}, {register}"
                 # Originally VIADD(stall=1), Q4(stall=4), R2UR. Moving Q4 away
                 # would reduce the VIADD -> R2UR spacing from 5 to 1 cycles.
                 # Keep the original 5-cycle spacing explicitly on VIADD.
@@ -91,12 +129,14 @@ def main():
                 old_hi = struct.unpack_from("<Q", changed, location + 8)[0]
                 vi_stall = (old_hi >> 41) & 15
                 q_stall = cc & 15
-                assert vi_stall == 1 and q_stall == 4
+                assert vi_stall + q_stall <= 15
+                if count == 4:
+                    assert vi_stall == 1 and q_stall == 4
                 new_hi = (old_hi & ~(15 << 41)) | ((vi_stall + q_stall) << 41)
                 struct.pack_into("<Q", changed, location + 8, new_hi)
-                control_edits.append({"pc": hex(pc + (count - 1)*16), "instruction": span[2],
+                control_edits.append({"pc": hex(pc + (count - 1)*16), "instruction": span[-2],
                                           "old_stall": vi_stall, "new_stall": vi_stall+q_stall,
-                                          "reason": "Preserve VIADD R6 -> R2UR UR20 fixed latency",
+                                          "reason": f"Preserve descriptor arithmetic {register} -> R2UR {descriptor} latency",
                                           "old_high_word": hex(old_hi), "new_high_word": hex(new_hi)})
         for op in ops.values():
             for target in re.findall(r"(?:BRA|BSSY\s+B\d+,)\s+(0x[0-9a-f]+)", op):
@@ -106,7 +146,7 @@ def main():
             return lo, hi & ~(15 << 41)
         assert collections.Counter(without_stall(raw[i:i+16]) for i in range(start, start+size, 16)) == \
                collections.Counter(without_stall(changed[i:i+16]) for i in range(start, start+size, 16))
-        report.append({"chunks": chunks, "stages": stages, "function": function,
+        report.append({"chunks": chunks, "stages": stages, "output_mode": mode[0] if mode else 0, "function": function,
                            "instructions": mapping, "control_edits": control_edits})
     assert len(raw) == len(changed)
     differences = {i for i, (a, b) in enumerate(zip(raw, changed)) if a != b}
@@ -132,7 +172,7 @@ def main():
     manifest = {"source_sha256": sha(raw), "result_sha256": sha(changed), "kernels": report,
                     "changed_bytes": len(differences), "all_other_bytes_identical": True,
                     "qgmma_order_preserved": True,
-                    "control_changes": "One VIADD stall 1 -> 5; all other controls preserved",
+                    "control_changes": "Explicit descriptor dependency stall extensions listed per kernel; all other controls preserved",
                     "tail_kernels_unchanged": True,
                     "source_compile_path": str(args.source.parent.resolve()),
                     "lineinfo_note": "Original line tables retained; use instruction PC mapping"}

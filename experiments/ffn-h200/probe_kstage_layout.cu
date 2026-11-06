@@ -4,8 +4,16 @@
 #include <cstdio>
 #include <vector>
 
-template <int Chunks, int Stages> void check_layout() {
-  using C = KStageConfig<Chunks, Stages>;
+template <int Chunks, int Stages, int OutputMode = 0> void check_layout() {
+  using C = KStageConfig<Chunks, Stages, OutputMode>;
+  if constexpr (OutputMode != 0) {
+    alignas(typename C::Storage) unsigned char bytes[sizeof(typename C::Storage)];
+    auto* storage = reinterpret_cast<typename C::Storage*>(bytes);
+    auto base = reinterpret_cast<uintptr_t>(storage);
+    auto output = reinterpret_cast<uintptr_t>(storage->output);
+    assert(output % 1024 == 0);
+    assert(output - base >= sizeof(typename C::InputStorage));
+  }
   typename C::Layout layout;
   std::vector<int> seen(cosize_v<typename C::Layout>);
   for (int s = 0; s < Stages * Chunks; ++s)
@@ -35,11 +43,16 @@ template <int Chunks, int Stages> void check_layout() {
     }
   }
   for (int n : outputs) assert(n == 1);
-  std::printf("PASS chunks=%d stages=%d smem=%zu bytes input_slots=%d output_bytes=32768\n",
-      Chunks, Stages, sizeof(typename C::Storage), Chunks * Stages);
+  std::printf("PASS chunks=%d stages=%d output_mode=%d smem=%zu bytes input_slots=%d output_bytes=32768\n",
+      Chunks, Stages, OutputMode, sizeof(typename C::Storage), Chunks * Stages);
 }
 int main() {
   check_layout<1, 5>();
   check_layout<1, 6>();
   check_layout<2, 3>();
+  check_layout<2, 2>();
+  check_layout<2, 2, 1>();
+  check_layout<2, 2, 2>();
+  check_layout<2, 2, 3>();
+  check_layout<2, 2, 4>();
 }

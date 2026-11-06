@@ -47,9 +47,14 @@ def main():
                   for n, t in a.source_files().items() if n.endswith(("gemm_kstage.cu", "ffn_ablation.cu", "sm90_fp8_gemm_1d2d.cuh"))}
         moved = []
         if label.startswith(("k128_", "k256_")):
-            chunks, stages = {"k128_s5_tma": (1, 5), "k128_s6_tma": (1, 6), "k256_s3_tma": (2, 3)}[label]
+            chunks, stages, mode = {
+                "k128_s5_tma": (1, 5, 0), "k128_s6_tma": (1, 6, 0), "k256_s3_tma": (2, 3, 0),
+                "k256_s2_alias_producer": (2, 2, 0), "k256_s2_consumer_immediate": (2, 2, 1),
+                "k256_s2_consumer_deferred_one": (2, 2, 2), "k256_s2_consumer_deferred_two": (2, 2, 3),
+                "k256_s2_producer_handoff": (2, 2, 4),
+            }[label]
             assert a.name() == "gemm_kstage"
-            region = next(r for r in patch["kernels"] if (r["chunks"], r["stages"]) == (chunks, stages))
+            region = next(r for r in patch["kernels"] if (r["chunks"], r["stages"], r.get("output_mode", 0)) == (chunks, stages, mode))
             for inst in region["instructions"]:
                 actual = a.sass_by_pc(base + int(inst["to_pc"], 16)).strip()
                 assert normalize(actual) == normalize(inst["sass"]), (label, inst, actual)

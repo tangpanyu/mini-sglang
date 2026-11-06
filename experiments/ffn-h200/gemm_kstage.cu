@@ -6,12 +6,16 @@
 #include <cute/arch/copy_sm90_tma.hpp>
 #include <cutlass/pipeline/sm90_pipeline.hpp>
 #include <cutlass/arch/reg_reconfig.h>
+#include <type_traits>
 
 using namespace cute;
 using Fp8 = cutlass::float_e4m3_t;
 using Bf16 = cutlass::bfloat16_t;
 
-template <int Chunks, int Stages>
+// OutputMode: 0 = producer store using X; 1 = separate output, immediate wait;
+// 2 = separate output, deferred wait; 3 = deferred wait with two issuing threads.
+// 4 = separate output, producer store with READY/FREE arrive-sync handoffs.
+template <int Chunks, int Stages, int OutputMode = 0>
 struct KStageConfig {
   static_assert(Chunks == 1 || Chunks == 2);
   using Layout = decltype(tile_to_shape(GMMA::Layout_K_SW128_Atom<Fp8>{},
@@ -24,20 +28,32 @@ struct KStageConfig {
   using Mma = decltype(make_tiled_mma(SM90_64x128x32_F32E4M3E4M3_SS_TN<>{},
       cute::Layout<Shape<_2, _1, _1>>{}));
   using Pipeline = cutlass::PipelineTmaAsync<Stages>;
-  struct Storage {
+  struct InputStorage {
     alignas(1024) Fp8 x[cosize_v<Layout>];
     alignas(1024) Fp8 w[cosize_v<Layout>];
     alignas(128) float sx[Chunks * Stages][128];
     float sg[256], su[256];
     typename Pipeline::SharedStorage pipeline;
   };
+  struct SeparateStorage : InputStorage {
+    // Zero swizzle base phase, matching the position-independent OutputLayout.
+    alignas(1024) Bf16 output[128 * 128];
+  };
+  using Storage = std::conditional_t<OutputMode == 0, InputStorage, SeparateStorage>;
   static_assert(sizeof(Storage) <= 227 * 1024);
 };
 
-// 256 math threads and the producer's first warp participate. Other producer
-// warps retire after releasing their registers. IDs 0/8 are reserved by CUTLASS.
+// Output participants execute different producer/consumer code paths, so use
+// barrier.sync/arrive, NOT bar.sync/arrive (the .aligned shorthand).
+// Default: 256 math threads + producer's first warp. Hardware IDs 9/10 are
+// READY/FREE; CUTLASS's user barrier 0 uses hardware ID 8 for weight scales.
+template <int Threads = 288, int Id = 9>
 __device__ __forceinline__ void output_sync() {
-  asm volatile("bar.sync 9, 288;" ::: "memory");
+  asm volatile("barrier.sync %0, %1;" :: "n"(Id), "n"(Threads) : "memory");
+}
+template <int Id>
+__device__ __forceinline__ void output_arrive() {
+  asm volatile("barrier.arrive %0, 288;" :: "n"(Id) : "memory");
 }
 
 __global__ void kstage_transpose_scales(const float* src, float* dst, int m, int nk, int pm) {
@@ -53,13 +69,13 @@ __global__ void kstage_transpose_scales(const float* src, float* dst, int m, int
     if (row < m && k + j < nk) dst[size_t(k + j) * pm + row] = tile[threadIdx.x][threadIdx.y + j];
 }
 
-template <int Chunks, int Stages, bool Tail, class Tma>
+template <int Chunks, int Stages, bool Tail, int OutputMode, class Tma>
 __global__ __launch_bounds__(384) void gemm_kstage(
     GemmKStageArgs a, __grid_constant__ const Tma tx,
     __grid_constant__ const Tma tg, __grid_constant__ const Tma tu,
     __grid_constant__ const TmaDescriptor ts,
     __grid_constant__ const TmaDescriptor og, __grid_constant__ const TmaDescriptor ou) {
-  using C = KStageConfig<Chunks, Stages>;
+  using C = KStageConfig<Chunks, Stages, OutputMode>;
   using Pipeline = typename C::Pipeline;
   extern __shared__ __align__(1024) unsigned char buffer[];
   auto& sm = *reinterpret_cast<typename C::Storage*>(buffer);
@@ -80,8 +96,12 @@ __global__ __launch_bounds__(384) void gemm_kstage(
   auto sw = make_tensor(make_smem_ptr(sm.w), typename C::Layout{});
   int nk = __shfl_sync(0xffffffff, a.d / 128, 0);
   int mm = (a.m + 127) / 128, nn = a.n / 128, tasks = mm * nn;
-  // Reuse the first 32 KiB of X only after both math WGs finish this GEMM.
-  auto* output = reinterpret_cast<__nv_bfloat16*>(sm.x);
+  // Separate output lets the producer prefetch the next GEMM throughout R2S/S2G.
+  auto* output = [&] {
+    if constexpr (OutputMode == 0) return reinterpret_cast<__nv_bfloat16*>(sm.x);
+    else return reinterpret_cast<__nv_bfloat16*>(sm.output);
+  }();
+  bool store_issuer = threadIdx.x < (OutputMode == 3 ? 2 : 1);
   if (wg == 2) {
     cutlass::arch::warpgroup_reg_dealloc<40>();
     if (threadIdx.x >= 288) return;
@@ -91,6 +111,7 @@ __global__ __launch_bounds__(384) void gemm_kstage(
     auto mu = tu.get_tma_tensor(make_shape(a.n, a.d));
     auto cx = tx.get_slice(Int<0>{}), cg = tg.get_slice(Int<0>{}), cu = tu.get_slice(Int<0>{});
     auto xd = cx.partition_D(sx), gd = cg.partition_D(sw), ud = cu.partition_D(sw);
+    bool output_pending = false;
     for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
       auto tile = tile_coord<true>(task, mm, nn);
       auto xs = cx.partition_S(local_tile(mx, Shape<_128, _128>{}, make_coord(tile.m, _)));
@@ -116,22 +137,47 @@ __global__ __launch_bounds__(384) void gemm_kstage(
             ++state;
           }
         }
-        output_sync();  // All input reads complete before X is repurposed.
-        output_sync();  // All consumer stores/proxy fences published.
-        if (leader) {
-          const auto* desc = kind == 0 ? &og : &ou;
-          SM90_TMA_STORE_2D::copy(desc, output, tile.n * 128, tile.m * 128);
-          SM90_TMA_STORE_2D::copy(desc, output + 128 * 64, tile.n * 128 + 64, tile.m * 128);
-          tma_store_arrive();
-          tma_store_wait<0>();  // Source-read completion makes X reusable.
+        if constexpr (OutputMode == 0) {
+          output_sync();  // All input reads complete before X is repurposed.
+          output_sync();  // All consumer stores/proxy fences published.
+          if (leader) {
+            const auto* desc = kind == 0 ? &og : &ou;
+            SM90_TMA_STORE_2D::copy(desc, output, tile.n * 128, tile.m * 128);
+            SM90_TMA_STORE_2D::copy(desc, output + 128 * 64, tile.n * 128 + 64, tile.m * 128);
+            tma_store_arrive();
+            tma_store_wait<0>();  // Source-read completion makes X reusable.
+          }
+          output_sync();
+        } else if constexpr (OutputMode == 4) {
+          // Prefetch this GEMM first, while the previous output is in flight.
+          // FREE (user ID 2 / hardware 10) releases the previous output slot.
+          if (output_pending) {
+            if (leader) tma_store_wait<0>();
+            output_arrive<10>();
+          }
+          // READY (user ID 1 / hardware 9) waits for consumers' R2S/fences.
+          output_sync<288, 9>();
+          if (leader) {
+            const auto* desc = kind == 0 ? &og : &ou;
+            SM90_TMA_STORE_2D::copy(desc, output, tile.n * 128, tile.m * 128);
+            SM90_TMA_STORE_2D::copy(desc, output + 128 * 64, tile.n * 128 + 64, tile.m * 128);
+            tma_store_arrive();
+          }
+          output_pending = true;
         }
-        output_sync();
+      }
+    }
+    if constexpr (OutputMode == 4) {
+      if (output_pending) {
+        if (leader) tma_store_wait<0>();
+        output_arrive<10>();
       }
     }
     if (leader) {
       pipe.producer_tail(state);
       // Also complete global stores before the issuing thread exits.
-      asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
+      if constexpr (OutputMode == 0 || OutputMode == 4)
+        asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
     }
   } else {
     cutlass::arch::warpgroup_reg_alloc<232>();
@@ -143,6 +189,7 @@ __global__ __launch_bounds__(384) void gemm_kstage(
     auto part = thr.make_fragment_C(coord), acc = thr.make_fragment_C(coord);
     static_assert(size(part) == 64);
     typename Pipeline::PipelineState state;
+    bool output_pending = false;
     for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
       auto tile = tile_coord<true>(task, mm, nn);
 #pragma unroll
@@ -195,7 +242,16 @@ __global__ __launch_bounds__(384) void gemm_kstage(
             next_full = pipe.consumer_try_wait(state, k + Chunks >= nk);
           }
         }
-        output_sync();
+        if constexpr (OutputMode == 0) {
+          output_sync();
+        } else if constexpr (OutputMode == 4) {
+          if (output_pending) output_sync<288, 10>();
+        } else {
+          // Each issuer waits for its own previous group before anyone may
+          // overwrite output. The preceding GEMM has overlapped that transfer.
+          if (store_issuer) tma_store_wait<0>();
+          output_sync<256>();
+        }
 #pragma unroll
         for (int i = 0; i < size(acc); i += 2) {
           int row = get<0>(coord(i)), col = get<1>(coord(i));
@@ -203,16 +259,42 @@ __global__ __launch_bounds__(384) void gemm_kstage(
           *reinterpret_cast<__nv_bfloat162*>(output + offset) = __floats2bfloat162_rn(acc(i), acc(i + 1));
         }
         tma_store_fence();
-        output_sync();
-        output_sync();  // Producer's TMA reads must finish before the next GEMM.
+        if constexpr (OutputMode == 0) {
+          output_sync();
+          output_sync();  // Producer's TMA reads must finish before the next GEMM.
+        } else if constexpr (OutputMode == 4) {
+          output_arrive<9>();
+          output_pending = true;
+        } else {
+          output_sync<256>();
+          if (store_issuer) {
+            const auto* desc = kind == 0 ? &og : &ou;
+            if constexpr (OutputMode == 3) {
+              // Lanes 0 and 1 each own one copy and one per-thread bulk group.
+              SM90_TMA_STORE_2D::copy(desc, output + threadIdx.x * 128 * 64,
+                                    tile.n * 128 + threadIdx.x * 64, tile.m * 128);
+            } else {
+              SM90_TMA_STORE_2D::copy(desc, output, tile.n * 128, tile.m * 128);
+              SM90_TMA_STORE_2D::copy(desc, output + 128 * 64, tile.n * 128 + 64, tile.m * 128);
+            }
+            tma_store_arrive();
+            if constexpr (OutputMode == 1) tma_store_wait<0>();
+          }
+          if constexpr (OutputMode == 1) output_sync<256>();
+        }
       }
     }
+    // .read only releases the shared source; also drain global writes on exit.
+    if constexpr (OutputMode == 4) {
+      if (output_pending) output_sync<288, 10>();
+    } else if constexpr (OutputMode != 0)
+      if (store_issuer) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
   }
 }
 
-template <int Chunks, int Stages>
+template <int Chunks, int Stages, int OutputMode = 0>
 int launch_kstage(const GemmKStageArgs& a, cudaStream_t stream) {
-  using C = KStageConfig<Chunks, Stages>;
+  using C = KStageConfig<Chunks, Stages, OutputMode>;
   auto layout = typename C::Layout{}(_, _, 0);
   auto make_load = [&](const Fp8* ptr, int rows) {
     auto g = make_tensor(make_gmem_ptr(ptr), make_layout(make_shape(rows, a.d), make_stride(a.d, _1{})));
@@ -240,8 +322,8 @@ int launch_kstage(const GemmKStageArgs& a, cudaStream_t stream) {
       a.sx, a.sx_transposed, a.m, nk, pm);
   auto err = cudaGetLastError();
   if (err != cudaSuccess) return err;
-  auto kernel = nk % Chunks ? gemm_kstage<Chunks, Stages, true, decltype(tx)> :
-                              gemm_kstage<Chunks, Stages, false, decltype(tx)>;
+  auto kernel = nk % Chunks ? gemm_kstage<Chunks, Stages, true, OutputMode, decltype(tx)> :
+                              gemm_kstage<Chunks, Stages, false, OutputMode, decltype(tx)>;
   err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(typename C::Storage));
   if (err != cudaSuccess) return err;
   int tasks = ((a.m + 127) / 128) * (a.n / 128);
@@ -256,6 +338,11 @@ extern "C" int gemm_kstage_run(const GemmKStageArgs* a, int variant, cudaStream_
     case 0: return launch_kstage<1, 5>(*a, stream);
     case 1: return launch_kstage<1, 6>(*a, stream);
     case 2: return launch_kstage<2, 3>(*a, stream);
+    case 3: return launch_kstage<2, 2>(*a, stream);
+    case 4: return launch_kstage<2, 2, 1>(*a, stream);
+    case 5: return launch_kstage<2, 2, 2>(*a, stream);
+    case 6: return launch_kstage<2, 2, 3>(*a, stream);
+    case 7: return launch_kstage<2, 2, 4>(*a, stream);
     default: return cudaErrorInvalidValue;
   }
 }

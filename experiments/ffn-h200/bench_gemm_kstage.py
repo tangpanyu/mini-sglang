@@ -11,7 +11,9 @@ import torch
 from bench import Kernels, check, inputs, metrics, ptr, reference, timing
 
 BUILD = Path(os.environ.get("GEMM_KSTAGE_BUILD", "/kstage-build"))
-LABELS = ("k128_s5_tma", "k128_s6_tma", "k256_s3_tma")
+LABELS = ("k128_s5_tma", "k128_s6_tma", "k256_s3_tma", "k256_s2_alias_producer",
+          "k256_s2_consumer_immediate", "k256_s2_consumer_deferred_one",
+          "k256_s2_consumer_deferred_two", "k256_s2_producer_handoff")
 
 
 class Args(C.Structure):
@@ -40,7 +42,7 @@ def allocate(shape):
     return scratch, output, guards
 
 
-def validate(engine, original, old, shape, seed, graph=False, zero=False):
+def validate(engine, original, old, shape, seed, graph=False, zero=False, variants=range(3)):
     tensors, _, _ = inputs(*shape, seed=seed, zero=zero)
     m, _, n = shape
     scratch, output, guards = allocate(shape)
@@ -53,7 +55,8 @@ def validate(engine, original, old, shape, seed, graph=False, zero=False):
     torch.cuda.synchronize()
     expected = [x.to(torch.bfloat16) for x in debug]
     checks = []
-    for v, name in enumerate(LABELS):
+    for v in variants:
+        name = LABELS[v]
         for e, schedule in ((original, "compiler"), (engine, "interleaved")):
             for x in output:
                 x.fill_(float("nan"))
@@ -89,20 +92,27 @@ def validate(engine, original, old, shape, seed, graph=False, zero=False):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", required=True, choices=("sanity", "bench", "profile"))
+    p.add_argument("--mode", required=True, choices=("sanity", "sync", "bench", "profile"))
+    p.add_argument("--suite", choices=("stage", "output-overlap"), default="stage")
     p.add_argument("--out", required=True, type=Path)
     args = p.parse_args()
     args.out.mkdir(exist_ok=True, parents=True)
     engine, original = Engine(), Engine("libgemm_kstage_original.so")
     old = Kernels(str(BUILD/"libffn_m128s5.so"))
+    variants = range(2, 8) if args.suite == "output-overlap" else range(3)
     result = {"mode": args.mode, "device": str(torch.cuda.get_device_properties()),
                   "sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in BUILD.glob("*.so")}}
-    if args.mode == "sanity":
-        result["checks"] = [validate(engine, original, old, shape, 713, graph=True) for shape in
+    result["suite"] = args.suite
+    if args.mode == "sync":
+        # More than 132 tiles exercises reuse of READY/FREE across persistent tasks.
+        result["checks"] = [validate(engine, original, old, shape, 117, variants=variants) for shape in
+                            ((129, 384, 256), (17024, 256, 128))]
+    elif args.mode == "sanity":
+        result["checks"] = [validate(engine, original, old, shape, 713, graph=True, variants=variants) for shape in
                             ((17, 128, 128), (129, 384, 256), (129, 512, 256), (129, 32896, 128))]
     else:
         if args.mode == "bench":
-            result["checks"] = [validate(engine, original, old, shape, seed, graph=shape[0] < 300, zero=z)
+            result["checks"] = [validate(engine, original, old, shape, seed, graph=shape[0] < 300, zero=z, variants=variants)
                                 for shape, seed, z in [((257, 512, 256), 29, False),
                                                       ((17, 256, 128), 19, True),
                                                       ((2048, 4096, 12288), 1147, False)]]
@@ -111,8 +121,9 @@ def main():
         scratch, output, guards = allocate(shape)
         q = torch.empty((shape[0], shape[2]), device="cuda", dtype=torch.float8_e4m3fn)
         scale = torch.empty((shape[0], shape[2]//128), device="cuda")
-        funcs = {name: (lambda v=v: engine.run(tensors, scratch, output, v)) for v, name in enumerate(LABELS)}
-        funcs["v10_k128_s5_no_output"] = lambda: old.fused(tensors, q, scale, 10)
+        funcs = {LABELS[v]: (lambda v=v: engine.run(tensors, scratch, output, v)) for v in variants}
+        if args.suite == "stage":
+            funcs["v10_k128_s5_no_output"] = lambda: old.fused(tensors, q, scale, 10)
         # The runner makes NVCC version queries work but rejects compilation.
         # An optional cache miss cannot silently spend GPU time compiling.
         try:
@@ -121,7 +132,7 @@ def main():
             def dg():
                 deep_gemm.fp8_gemm_nt((tensors[0], tensors[3]), (w, sw), gu)
             dg()
-            funcs[LABELS[-1]]()
+            funcs[LABELS[variants[-1]]]()
             torch.cuda.synchronize()
             result["deepgemm_reference"] = [metrics(output[0], gu[:, :shape[2]]), metrics(output[1], gu[:, shape[2]:])]
             assert all(x["finite"] and x["nrmse"] < .02 for x in result["deepgemm_reference"])
@@ -131,7 +142,7 @@ def main():
                 raise
             result["deepgemm_skipped"] = "Cached kernel unavailable; GPU compilation disabled: " + str(exc)
         result["shape"] = shape
-        result["scope"] = "Input-scale preparation + GEMM; new controls and DeepGEMM write BF16 G/U, old v10 writes no output"
+        result["scope"] = "Input-scale preparation + GEMM; all GEMM controls and DeepGEMM write BF16 G/U; stage suite also includes old v10 without output"
         if args.mode == "bench":
             result["timing"] = timing(funcs, rounds=9, samples=20, repeats=8)
             print("TIMING", {n: r["median_us"] for n, r in result["timing"].items()}, flush=True)

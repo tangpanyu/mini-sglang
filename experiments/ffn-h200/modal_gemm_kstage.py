@@ -27,10 +27,10 @@ if modal.is_local():
     image = image.add_local_dir(OLD, str(Path(old_manifest["source"]).parent), ignore=["*.so", "*.sass", "*.txt"])
 
 
-@base.app.function(image=image, gpu="H200", cpu=2, memory=8192, timeout=240,
+@base.app.function(image=image, gpu="H200", cpu=2, memory=8192, timeout=210,
                    retries=0, max_containers=1, scaledown_window=2,
                    volumes={"/cache": base.cache})
-def run_gemm_kstage_gpu(label):
+def run_gemm_kstage_gpu(label, suite):
     start = time.monotonic()
     out = Path("/cache/gemm-kstage")/label
     out.mkdir(parents=True, exist_ok=False)
@@ -39,19 +39,23 @@ def run_gemm_kstage_gpu(label):
     compiler.write_text('#!/bin/sh\nif [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then\n  exec /usr/local/cuda/bin/nvcc --version\nfi\necho "GPU JIT compilation disabled for this experiment" >&2\nexit 97\n')
     compiler.chmod(0o755)
     env = dict(os.environ, DG_JIT_NVCC_COMPILER=str(compiler), DG_JIT_USE_NVRTC="0")
-    driver = ["python", "-u", "/experiment/bench_gemm_kstage.py", "--out", str(out), "--mode"]
+    driver = ["python", "-u", "/experiment/bench_gemm_kstage.py", "--out", str(out), "--suite", suite, "--mode"]
     report = "ffn-gemm-k128s5-k128s6-k256s3-tma-vs-v10-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
+    if suite == "output-overlap":
+        report = "ffn-gemm-k256-output-producer-vs-consumer-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
     commands = [
         ("memcheck", [base.SANITIZER, "--tool", "memcheck", "--error-exitcode", "97"] + driver + ["sanity"]),
+        *([("synccheck", [base.SANITIZER, "--tool", "synccheck", "--error-exitcode", "97"] + driver + ["sync"])]
+          if suite == "output-overlap" else []),
         ("bench", driver + ["bench"]),
         ("ncu", ["/usr/local/cuda/bin/ncu", "--set", "full", "--clock-control", "none",
                  "--profile-from-start", "off", "--kernel-name", "regex:gemm_kstage|fused_ffn|sm90_fp8_gemm_1d2d",
-                 "--launch-count", "10", "--import-source", "yes", "--source-folders", "/kstage-build,/cache/deepgemm",
+                 "--launch-count", "14" if suite == "output-overlap" else "10", "--import-source", "yes", "--source-folders", "/kstage-build,/cache/deepgemm",
                  "--force-overwrite", "-o", str(out/report)] + driver + ["profile"]),
     ]
     results, rc = [], 0
     for name, command in commands:
-        remaining = 210 - (time.monotonic() - start)
+        remaining = 180 - (time.monotonic() - start)
         if remaining <= 1:
             rc = 124
             break
@@ -77,8 +81,9 @@ def run_gemm_kstage_gpu(label):
 
 
 @base.app.local_entrypoint()
-def gemm_kstage_main(label: str, volume_http_proxy: bool = False):
+def gemm_kstage_main(label: str, volume_http_proxy: bool = False, suite: str = "stage"):
     assert re.fullmatch(r"[a-z0-9-]+", label)
+    assert suite in ("stage", "output-overlap")
     out = base.ART/"evidence"/label
     out.mkdir(exist_ok=False)
     for name in ("gemm_kstage.cu", "gemm_kstage.h", "patch_kstage_sass.py", "bench_gemm_kstage.py",
@@ -88,18 +93,19 @@ def gemm_kstage_main(label: str, volume_http_proxy: bool = False):
     ledger_path = base.ART/"budget-ledger.json"
     ledger = json.loads(ledger_path.read_text())
     held = sum(c.get("settled_held_usd", c.get("held_usd", c["reserved_usd"])) for c in ledger["calls"])
-    assert held + .40 <= ledger["ceiling_usd"] <= 28
-    row = {"label": label, "app_id": base.app.app_id, "build": BUILD, "reserved_usd": .40,
-               "timeout_seconds": 240, "mode": "k256-two-k128-tma-bf16-output-controls-full-ncu"}
+    reservation = .325  # 210s hard limit + 30s startup margin at the ledger rate.
+    assert held + reservation <= ledger["ceiling_usd"] <= 28
+    row = {"label": label, "app_id": base.app.app_id, "build": BUILD, "reserved_usd": reservation,
+               "timeout_seconds": 210, "mode": suite + "-bf16-output-controls-full-ncu"}
     ledger["calls"].append(row)
     ledger["all_apps_stopped"] = False
     ledger_path.write_text(json.dumps(ledger, indent=2)+"\n")
-    call = run_gemm_kstage_gpu.spawn(label)
+    call = run_gemm_kstage_gpu.spawn(label, suite)
     (out/"call.json").write_text(json.dumps({"call_id": call.object_id, "app_id": base.app.app_id}, indent=2)+"\n")
-    result = call.get(timeout=270)
+    result = call.get(timeout=240)
     (out/"remote-result.json").write_text(json.dumps(result, indent=2)+"\n")
     row.update(seconds=result["seconds"], returncode=result["returncode"],
-               held_usd=min(.40, (result["seconds"]+30)*.001305166666666667+.01))
+               held_usd=min(reservation, (result["seconds"]+30)*.001305166666666667+.01))
     ledger_path.write_text(json.dumps(ledger, indent=2)+"\n")
     if volume_http_proxy:
         from modal._utils import http_utils
