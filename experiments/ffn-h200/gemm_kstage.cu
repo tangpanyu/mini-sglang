@@ -22,6 +22,7 @@ using Bf16 = cutlass::bfloat16_t;
 // 10 = mode 9 with WG-local output sync followed by one filled arrival.
 // Mode 10 is diagnostic only: H200 racecheck reports output-slot WAW hazards.
 // Keep mode 9 as the validated baseline; no timing result is accepted for 10.
+// 11 = mode 9 with warp-uniform A/B descriptor bases, as in DeepGEMM.
 // Mode 7 was an experimental named-barrier control, withdrawn after racecheck.
 template <int Chunks, int Stages, int OutputMode = 0>
 struct KStageConfig {
@@ -36,8 +37,9 @@ struct KStageConfig {
   using Mma = decltype(make_tiled_mma(SM90_64x128x32_F32E4M3E4M3_SS_TN<>{},
       cute::Layout<Shape<_2, _1, _1>>{}));
   using Pipeline = cutlass::PipelineTmaAsync<Stages>;
+  static constexpr bool UniformDesc = OutputMode == 11;
   static constexpr bool SingleOutputArrive = OutputMode == 10;
-  static constexpr bool WgScales = OutputMode == 9 || SingleOutputArrive;
+  static constexpr bool WgScales = OutputMode == 9 || SingleOutputArrive || UniformDesc;
   static constexpr bool WgOutput = OutputMode == 6 || OutputMode == 8 || WgScales;
   static constexpr int ScaleCopies = WgScales ? 2 : 1;
   using WgOutputLayout = decltype(as_position_independent_swizzle_layout(
@@ -247,8 +249,20 @@ __global__ __launch_bounds__(384) void gemm_kstage(
     typename C::Mma mma;
     auto thr = mma.get_slice(threadIdx.x);
     auto coord = thr.partition_C(make_identity_tensor(Shape<_128, _128>{}));
-    auto ra = thr.make_fragment_A(thr.partition_A(sx));
-    auto rb = thr.make_fragment_B(thr.partition_B(sw));
+    auto uniform_fragment = [](auto fragment) {
+      if constexpr (C::UniformDesc) {
+        // The SS descriptors are identical within each warp. Publish that
+        // fact to the compiler without changing per-thread C ownership.
+        auto desc = fragment.data().desc_;
+        desc.reg32_[0] = __shfl_sync(0xffffffff, desc.reg32_[0], 0);
+        desc.reg32_[1] = __shfl_sync(0xffffffff, desc.reg32_[1], 0);
+        return make_tensor(GMMA::DescriptorIterator{desc}, fragment.layout());
+      } else {
+        return fragment;
+      }
+    };
+    auto ra = uniform_fragment(thr.make_fragment_A(thr.partition_A(sx)));
+    auto rb = uniform_fragment(thr.make_fragment_B(thr.partition_B(sw)));
     auto part = thr.make_fragment_C(coord), acc = thr.make_fragment_C(coord);
     static_assert(size(part) == 64);
     typename Pipeline::PipelineState state;
@@ -482,6 +496,7 @@ extern "C" int gemm_kstage_run(const GemmKStageArgs* a, int variant, cudaStream_
     case 12: return launch_kstage<2, 3, 8>(*a, stream);
     case 13: return launch_kstage<2, 3, 9>(*a, stream);
     case 14: return launch_kstage<2, 3, 10>(*a, stream);
+    case 15: return launch_kstage<2, 3, 11>(*a, stream);
     default: return cudaErrorInvalidValue;
   }
 }

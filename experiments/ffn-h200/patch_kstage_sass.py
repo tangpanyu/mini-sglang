@@ -102,6 +102,12 @@ REVISIONS["e3a5464550e7d8b95971f2345e87cd6977545f1fde2b396417d4ecce0ed34882"] = 
 REVISIONS["2369e7bbc7ff5e6b07497f38fa809dc1eb522fb76f692a47adea0f2622931fe0"] = {
     **REVISIONS["e3a5464550e7d8b95971f2345e87cd6977545f1fde2b396417d4ecce0ed34882"],
 }
+# Direct A/B descriptor-base broadcasts. Mode 11 already places all four Q4s
+# before scale FMULs; keep its machine code intact and patch the old controls.
+REVISIONS["87d4a10e9d1c285fd5ac1e215d4a5506a77b7b011b40f0f73e309493c091fe2c"] = {
+    **REVISIONS["2369e7bbc7ff5e6b07497f38fa809dc1eb522fb76f692a47adea0f2622931fe0"],
+    (2, 3, 11): [],
+}
 
 
 def parse(text):

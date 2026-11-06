@@ -58,6 +58,7 @@ def main():
                 "k256_s3_wg_mbarrier_uniform": (2, 3, 8),
                 "k256_s3_wg_mbarrier_private_scales": (2, 3, 9),
                 "k256_s3_wg_mbarrier_single_arrive": (2, 3, 10),
+                "k256_s3_wg_mbarrier_uniform_desc": (2, 3, 11),
             }[label]
             assert a.name() == "gemm_kstage"
             region = next(r for r in patch["kernels"] if (r["chunks"], r["stages"], r.get("output_mode", 0)) == (chunks, stages, mode))
@@ -65,6 +66,16 @@ def main():
                 actual = a.sass_by_pc(base + int(inst["to_pc"], 16)).strip()
                 assert normalize(actual) == normalize(inst["sass"]), (label, inst, actual)
                 moved.append({"pc": inst["to_pc"], "sass": actual})
+            # Also verify compiler-generated candidates with an empty patch:
+            # their four Q4 -> scale FMUL -> wait windows must be present in
+            # the loaded kernel, not just in the local build's disassembly.
+            for window in region["scale_windows"]:
+                q4 = a.sass_by_pc(base + int(window["q4_pc"], 16))
+                wait = a.sass_by_pc(base + int(window["wait_pc"], 16))
+                assert "QGMMA.64x128x32" in q4 and "gsb0" in q4
+                assert "WARPGROUP.DEPBAR" in wait
+                for pc in window["fmul_pcs"]:
+                    assert a.sass_by_pc(base + int(pc, 16)).strip().startswith("FMUL ")
             assert any(n.endswith("gemm_kstage.cu") and r["sha256"] == source_hash for n, r in source.items())
             assert counts["STG"] == counts["LDL"] == counts["STL"] == 0
             assert counts["UTMASTG"] > 0
