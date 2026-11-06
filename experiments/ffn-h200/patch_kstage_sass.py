@@ -91,6 +91,17 @@ REVISIONS["a8e5537f16a543fd472574a231e3612e09a3898863ceb9cc0bb849610b03e552"] = 
     **REVISIONS["d72f138b6cfa7fb3a904326869f8d41921ea61e438c0119320010957f8c58220"],
     (2, 3, 9): [(0x2290, 3), (0x3ac0, 3)],
 }
+# WG-local output sync, then one filled arrival. All 26 prior kernels unchanged.
+# G wave 0 needs the same descriptor-latency preservation as earlier controls.
+REVISIONS["e3a5464550e7d8b95971f2345e87cd6977545f1fde2b396417d4ecce0ed34882"] = {
+    **REVISIONS["a8e5537f16a543fd472574a231e3612e09a3898863ceb9cc0bb849610b03e552"],
+    (2, 3, 10): [(0x1b50, 4), (0x22a0, 3), (0x3ae0, 3)],
+}
+# The output handoff uses unaligned barrier.sync for partial-CTA participation.
+# Scale and descriptor instructions retain the same reviewed PCs and controls.
+REVISIONS["2369e7bbc7ff5e6b07497f38fa809dc1eb522fb76f692a47adea0f2622931fe0"] = {
+    **REVISIONS["e3a5464550e7d8b95971f2345e87cd6977545f1fde2b396417d4ecce0ed34882"],
+}
 
 
 def parse(text):
@@ -145,7 +156,8 @@ def main():
                 # Reuses R6 after FMUL; preserve that ordering. Q4 reads the
                 # uniform descriptors and R24..R87, so it can precede all three.
                 assert span[2] in ("VIADD R6, R155, UR7", "VIADD R6, R155, UR9",
-                                   "VIADD R2, R154, UR7", "VIADD R22, R159, UR6")
+                                   "VIADD R2, R154, UR7", "VIADD R22, R159, UR6",
+                                   "VIADD R2, R153, UR7")
             prepares_other_descriptor = count == 5 and span[3].startswith("R2UR ")
             if prepares_other_descriptor:
                 # These two instructions build the next A descriptor in UR12.

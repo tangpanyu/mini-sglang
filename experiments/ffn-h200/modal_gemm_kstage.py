@@ -49,21 +49,28 @@ def run_gemm_kstage_gpu(label, suite):
         report = "ffn-gemm-k256s3-wg-mbarrier-uniform-vs-half-output-vs-alias-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
     elif suite == "wg-scales":
         report = "ffn-gemm-k256s3-wg-private-vs-shared-scales-vs-half-output-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
+    elif suite == "wg-arrive":
+        report = "ffn-gemm-k256s3-wg-single-vs-all-arrive-private-scales-vs-deepgemm-m2048-d4096-i12288-full-" + label.rsplit("-", 1)[-1]
     commands = [
         ("memcheck", [base.SANITIZER, "--tool", "memcheck", "--error-exitcode", "97"] + driver + ["sanity"]),
         *([("synccheck", [base.SANITIZER, "--tool", "synccheck", "--error-exitcode", "97"] + driver + ["sync"])]
           if suite != "stage" else []),
+        *([("racecheck-smoke", [base.SANITIZER, "--tool", "racecheck", "--kernel-name", "kernel_substring=gemm_kstage", "--racecheck-report", "hazard", "--print-limit", "12", "--error-exitcode", "97"] + driver + ["race-smoke"])]
+          if suite == "wg-arrive" else []),
         *([("racecheck", [base.SANITIZER, "--tool", "racecheck", "--error-exitcode", "97"] + driver + ["race"])]
-          if suite in ("wg-output", "wg-scales") else []),
+          if suite in ("wg-output", "wg-scales", "wg-arrive") else []),
         ("bench", driver + ["bench"]),
         ("ncu", ["/usr/local/cuda/bin/ncu", "--set", "full", "--clock-control", "none",
                  "--profile-from-start", "off", "--kernel-name", "regex:gemm_kstage|fused_ffn|sm90_fp8_gemm_1d2d",
-                 "--launch-count", "12" if suite == "output-overlap" else "8" if suite == "wg-scales" else "10", "--import-source", "yes", "--source-folders", "/kstage-build,/cache/deepgemm",
+                 "--launch-count", {"output-overlap": "12", "wg-scales": "8", "wg-arrive": "6"}.get(suite, "10"), "--import-source", "yes", "--source-folders", "/kstage-build,/cache/deepgemm",
                  "--force-overwrite", "-o", str(out/report)] + driver + ["profile"]),
     ]
+    if suite == "wg-arrive":
+        # Fail early on the output handoff before the larger validation matrix.
+        commands.sort(key=lambda item: item[0] != "racecheck-smoke")
     results, rc = [], 0
     for name, command in commands:
-        remaining = 180 - (time.monotonic() - start)
+        remaining = (110 if suite == "wg-arrive" else 180) - (time.monotonic() - start)
         if remaining <= 1:
             rc = 124
             break
@@ -71,8 +78,8 @@ def run_gemm_kstage_gpu(label, suite):
             try:
                 rc = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
                                     timeout=min(remaining, {"memcheck": 45, "synccheck": 40,
-                                                "racecheck": 35, "bench": 60, "ncu": 90}.get(name, remaining))
-                                    if suite in ("wg-output", "wg-scales") else remaining).returncode
+                                                "racecheck-smoke": 25, "racecheck": 35, "bench": 60, "ncu": 90}.get(name, remaining))
+                                    if suite in ("wg-output", "wg-scales", "wg-arrive") else remaining).returncode
             except subprocess.TimeoutExpired:
                 rc = 124
                 log.write("\nBounded subprocess timeout\n")
@@ -93,7 +100,7 @@ def run_gemm_kstage_gpu(label, suite):
 @base.app.local_entrypoint()
 def gemm_kstage_main(label: str, volume_http_proxy: bool = False, suite: str = "stage"):
     assert re.fullmatch(r"[a-z0-9-]+", label)
-    assert suite in ("stage", "output-overlap", "half-output", "wg-output", "wg-scales")
+    assert suite in ("stage", "output-overlap", "half-output", "wg-output", "wg-scales", "wg-arrive")
     out = base.ART/"evidence"/label
     out.mkdir(exist_ok=False)
     for name in ("gemm_kstage.cu", "gemm_kstage.h", "patch_kstage_sass.py", "bench_gemm_kstage.py",
@@ -103,16 +110,19 @@ def gemm_kstage_main(label: str, volume_http_proxy: bool = False, suite: str = "
     ledger_path = base.ART/"budget-ledger.json"
     ledger = json.loads(ledger_path.read_text())
     held = sum(c.get("settled_held_usd", c.get("held_usd", c["reserved_usd"])) for c in ledger["calls"])
-    reservation = .325  # 210s hard limit + 30s startup margin at the ledger rate.
+    # The two-variant arrival comparison fits a shorter bounded invocation.
+    hard_timeout = 140 if suite == "wg-arrive" else 210
+    reservation = .233 if suite == "wg-arrive" else .325
     assert held + reservation <= ledger["ceiling_usd"] <= 28
     row = {"label": label, "app_id": base.app.app_id, "build": BUILD, "reserved_usd": reservation,
-               "timeout_seconds": 210, "mode": suite + "-bf16-output-controls-full-ncu"}
+               "timeout_seconds": hard_timeout, "mode": suite + "-bf16-output-controls-full-ncu"}
     ledger["calls"].append(row)
     ledger["all_apps_stopped"] = False
     ledger_path.write_text(json.dumps(ledger, indent=2)+"\n")
-    call = run_gemm_kstage_gpu.spawn(label, suite)
+    worker = run_gemm_kstage_gpu.with_options(timeout=hard_timeout) if suite == "wg-arrive" else run_gemm_kstage_gpu
+    call = worker.spawn(label, suite)
     (out/"call.json").write_text(json.dumps({"call_id": call.object_id, "app_id": base.app.app_id}, indent=2)+"\n")
-    result = call.get(timeout=240)
+    result = call.get(timeout=hard_timeout + 30)
     (out/"remote-result.json").write_text(json.dumps(result, indent=2)+"\n")
     row.update(seconds=result["seconds"], returncode=result["returncode"],
                held_usd=min(reservation, (result["seconds"]+30)*.001305166666666667+.01))

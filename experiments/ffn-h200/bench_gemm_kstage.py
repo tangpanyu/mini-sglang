@@ -16,7 +16,7 @@ LABELS = ("k128_s5_tma", "k128_s6_tma", "k256_s3_tma", "k256_s2_alias_producer",
           "k256_s2_consumer_deferred_two", "k256_s2_producer_handoff",
           "k256_s2_consumer_half_output", "k256_s3_consumer_half_output",
           "k256_s3_wg_mbarrier", "retired_wg_named", "k256_s3_wg_mbarrier_uniform",
-          "k256_s3_wg_mbarrier_private_scales")
+          "k256_s3_wg_mbarrier_private_scales", "k256_s3_wg_mbarrier_single_arrive")
 
 
 class Args(C.Structure):
@@ -96,8 +96,8 @@ def validate(engine, original, old, shape, seed, graph=False, zero=False, varian
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", required=True, choices=("sanity", "sync", "race", "bench", "profile"))
-    p.add_argument("--suite", choices=("stage", "output-overlap", "half-output", "wg-output", "wg-scales"), default="stage")
+    p.add_argument("--mode", required=True, choices=("sanity", "sync", "race-smoke", "race", "bench", "profile"))
+    p.add_argument("--suite", choices=("stage", "output-overlap", "half-output", "wg-output", "wg-scales", "wg-arrive"), default="stage")
     p.add_argument("--out", required=True, type=Path)
     args = p.parse_args()
     args.out.mkdir(exist_ok=True, parents=True)
@@ -106,14 +106,41 @@ def main():
     # Retire the two-issuer candidate (6); keep its ID/label for archived reports.
     variants = {"stage": (0, 1, 2), "output-overlap": (2, 3, 4, 5, 7),
                 "half-output": (2, 5, 8, 9), "wg-output": (2, 9, 10, 12),
-                "wg-scales": (9, 12, 13)}[args.suite]
+                "wg-scales": (9, 12, 13), "wg-arrive": (13, 14)}[args.suite]
     result = {"mode": args.mode, "device": str(torch.cuda.get_device_properties()),
                   "sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in BUILD.glob("*.so")}}
     result["suite"] = args.suite
-    if args.mode == "race":
-        race_variants = (13,) if args.suite == "wg-scales" else (10, 12)
+    if args.mode == "race-smoke":
+        assert args.suite == "wg-arrive"
+        # A self-contained CPU oracle avoids invoking an excluded WGMMA
+        # reference kernel while racecheck instruments only gemm_kstage.
+        shape = (129, 384, 256)
+        tensors, _, _ = inputs(*shape, seed=217)
+        x, wg, wu, sx, sg, su = [t.float().cpu() for t in tensors]
+        expected = []
+        for w, sw in ((wg, sg), (wu, su)):
+            acc = torch.zeros(shape[0], shape[2])
+            for k in range(shape[1] // 128):
+                part = x[:, k*128:(k+1)*128] @ w[:, k*128:(k+1)*128].T
+                acc.add_(part * (sx[:, k, None] * sw[:, k].repeat_interleave(128)[None, :]))
+            expected.append(acc.to(torch.bfloat16))
+        scratch, output, guards = allocate(shape)
+        result["checks"] = []
+        for e, schedule in ((original, "compiler"), (engine, "interleaved")):
+            print("CHECK_BEGIN", shape, LABELS[14], schedule, flush=True)
+            e.run(tensors, scratch, output, 14)
+            torch.cuda.synchronize()
+            comparisons = [metrics(a.cpu(), b) for a, b in zip(output, expected)]
+            assert all(c["finite"] and c["nrmse"] < .004 for c in comparisons)
+            assert all((g[:128] == -1234).all() and (g[-128:] == -1234).all() for g in guards)
+            result["checks"].append({"shape": shape, "schedule": schedule,
+                                     "independent_cpu_reference": comparisons, "guard_untouched": True})
+    elif args.mode == "race":
+        race_variants = {"wg-scales": (13,), "wg-arrive": (14,)}.get(args.suite, (10, 12))
         race_shapes = ((129, 384, 256), (17, 32896, 128), (17024, 256, 128)) \
-            if args.suite == "wg-scales" else ((17, 128, 128), (129, 384, 256))
+            if args.suite in ("wg-scales", "wg-arrive") else ((17, 128, 128), (129, 384, 256))
+        if args.suite == "wg-arrive":
+            race_shapes = race_shapes[1:]  # The separately gated smoke test covered the first shape.
         result["checks"] = [validate(engine, original, old, shape, 217, variants=race_variants)
                             for shape in race_shapes]
     elif args.mode == "sync":

@@ -96,4 +96,5 @@ int main() {
   check_layout<2, 3, 6>();
   check_layout<2, 3, 8>();
   check_layout<2, 3, 9>();
+  check_layout<2, 3, 10>();
 }

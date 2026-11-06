@@ -19,6 +19,9 @@ using Bf16 = cutlass::bfloat16_t;
 // 6 = warp 9 stores WG0 then WG1 through one 16 KiB slot using mbarriers.
 // 8 = same protocol, explicitly broadcast the WG index within each warp.
 // 9 = mode 8 with a private weight-scale cache and named barrier per math WG.
+// 10 = mode 9 with WG-local output sync followed by one filled arrival.
+// Mode 10 is diagnostic only: H200 racecheck reports output-slot WAW hazards.
+// Keep mode 9 as the validated baseline; no timing result is accepted for 10.
 // Mode 7 was an experimental named-barrier control, withdrawn after racecheck.
 template <int Chunks, int Stages, int OutputMode = 0>
 struct KStageConfig {
@@ -33,7 +36,8 @@ struct KStageConfig {
   using Mma = decltype(make_tiled_mma(SM90_64x128x32_F32E4M3E4M3_SS_TN<>{},
       cute::Layout<Shape<_2, _1, _1>>{}));
   using Pipeline = cutlass::PipelineTmaAsync<Stages>;
-  static constexpr bool WgScales = OutputMode == 9;
+  static constexpr bool SingleOutputArrive = OutputMode == 10;
+  static constexpr bool WgScales = OutputMode == 9 || SingleOutputArrive;
   static constexpr bool WgOutput = OutputMode == 6 || OutputMode == 8 || WgScales;
   static constexpr int ScaleCopies = WgScales ? 2 : 1;
   using WgOutputLayout = decltype(as_position_independent_swizzle_layout(
@@ -65,6 +69,7 @@ struct KStageConfig {
 // Default: 256 math threads + producer's first warp. Hardware IDs 9/10 are
 // READY/FREE; shared weight scales use CUTLASS user barrier 0 (hardware 8).
 // Mode 9 has no named output barriers: hardware 8/9 belong to WG0/WG1 scales.
+// Mode 10 additionally uses hardware 10/11 for WG-local output publication.
 template <int Threads = 288, int Id = 9>
 __device__ __forceinline__ void output_sync() {
   asm volatile("barrier.sync %0, %1;" :: "n"(Id), "n"(Threads) : "memory");
@@ -114,7 +119,7 @@ __global__ __launch_bounds__(384) void gemm_kstage(
     if (threadIdx.x == 256) {
       sm.grant[0].init(1);
       sm.grant[1].init(1);
-      sm.filled.init(128);  // Pure thread arrivals; transaction count stays zero.
+      sm.filled.init(C::SingleOutputArrive ? 1 : 128);  // No transaction bytes.
     }
   }
   __syncthreads();
@@ -330,7 +335,16 @@ __global__ __launch_bounds__(384) void gemm_kstage(
                 __floats2bfloat162_rn(acc(i), acc(i + 1));
           }
           tma_store_fence();  // Every writer publishes to the TMA async proxy.
-          sm.filled.arrive();
+          if constexpr (C::SingleOutputArrive) {
+            // Only this WG participates. The leader publishes after all writers
+            // have completed their stores and proxy fences (scale IDs are 0/1).
+            // Producer warps never execute this instruction: use the
+            // unaligned PTX form rather than bar.sync's CTA-wide promise.
+            asm volatile("barrier.sync %0, 128;" :: "r"(wg + 10) : "memory");
+            if (leader) sm.filled.arrive();
+          } else {
+            sm.filled.arrive();
+          }
           // The shared copy now owns the result; registers can be reused without
           // waiting for S2G. The output issuer releases the slot after wait.read.
           continue;
@@ -467,6 +481,7 @@ extern "C" int gemm_kstage_run(const GemmKStageArgs* a, int variant, cudaStream_
     case 10: return launch_kstage<2, 3, 6>(*a, stream);
     case 12: return launch_kstage<2, 3, 8>(*a, stream);
     case 13: return launch_kstage<2, 3, 9>(*a, stream);
+    case 14: return launch_kstage<2, 3, 10>(*a, stream);
     default: return cudaErrorInvalidValue;
   }
 }
