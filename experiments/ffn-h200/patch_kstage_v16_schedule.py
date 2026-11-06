@@ -66,7 +66,7 @@ def trace(sequence, texts):
     return signatures, values
 
 
-def consumer_register_check(ops):
+def consumer_register_check(ops, exit_pc=0x41a0):
     todo, seen = [0x480], set()
     while todo:
         pc = todo.pop()
@@ -80,11 +80,11 @@ def consumer_register_check(ops):
             todo.append(int(branch[1], 16))
         if op != "EXIT" and not op.startswith("BRA "):
             todo.append(pc + 16)
-    assert 0x41a0 in seen and 0x41b0 not in seen
+    assert exit_pc in seen and exit_pc + 16 not in seen
     return len(seen)
 
 
-def patch(raw, start, ops, record, pipeline, delayed):
+def patch(raw, start, ops, record, pipeline, delayed, descriptor_base=8):
     result = bytearray(raw)
     mappings, controls, windows, renames, touched = [], [], [], [], set()
     waves = record["scale_windows"]
@@ -106,7 +106,8 @@ def patch(raw, start, ops, record, pipeline, delayed):
                     continue
                 for pc in prep[half][j]:
                     dest = int(re.match(r"\S+ UR(\d+),", ops[pc])[1])
-                    target = base + dest - 8
+                    assert descriptor_base <= dest < descriptor_base + 4
+                    target = base + dest - descriptor_base
                     lo, hi = struct.unpack("<QQ", encoded[pc])
                     assert (lo >> 16) & 63 == dest
                     encoded[pc][:] = struct.pack("<QQ", (lo & ~(63 << 16)) | target << 16, hi)
@@ -114,10 +115,10 @@ def patch(raw, start, ops, record, pipeline, delayed):
                     renames.append({"pc": hex(pc), "from": f"UR{dest}", "to": f"UR{target}"})
                 pc = q[half][j + 1]
                 lo, hi = struct.unpack("<QQ", encoded[pc])
-                assert (lo >> 24) & 63 == 8
+                assert (lo >> 24) & 63 == descriptor_base
                 encoded[pc][:] = struct.pack("<QQ", (lo & ~(63 << 24)) | base << 24, hi)
-                texts[pc] = ops[pc].replace("gdesc[UR8]", f"gdesc[UR{base}]")
-                renames.append({"pc": hex(pc), "from": "gdesc[UR8]", "to": f"gdesc[UR{base}]"})
+                texts[pc] = ops[pc].replace(f"gdesc[UR{descriptor_base}]", f"gdesc[UR{base}]")
+                renames.append({"pc": hex(pc), "from": f"gdesc[UR{descriptor_base}]", "to": f"gdesc[UR{base}]"})
         order = old[:]
         if pipeline:
             # First Q stays put. Prepare Q3 while Q2's new descriptor matures;
@@ -194,7 +195,8 @@ def patch(raw, start, ops, record, pipeline, delayed):
             updated.update(qgmma_pcs=[translate(pc) for pc in w["qgmma_pcs"]],
                            q4_pc=translate(w["q4_pc"]), wait_pc=translate(w["wait_pc"]),
                            fmul_pcs=[translate(pc) for pc in w["fmul_pcs"]],
-                           descriptor_registers=["UR8", "UR32" if pipeline else "UR8", "UR36" if pipeline else "UR8", "UR40"],
+                           descriptor_registers=[f"UR{descriptor_base}", "UR32" if pipeline else f"UR{descriptor_base}",
+                                                 "UR36" if pipeline else f"UR{descriptor_base}", "UR40"],
                            scale_loads=[dict(x, pc=translate(x["pc"])) for x in w["scale_loads"]],
                            q4_after_last_scale_lds=delayed)
             assert int(updated['q4_pc'], 16) < min(int(x, 16) for x in updated['fmul_pcs'])

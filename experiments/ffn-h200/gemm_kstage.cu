@@ -26,6 +26,7 @@ using Bf16 = cutlass::bfloat16_t;
 // 12 = mode 11, explicit descriptor offsets and direct CuTe MMA atom calls.
 // 13 = mode 11, B scales before full wait and A scales before WGMMA fence.
 // 14 = both changes. Modes 12..14 keep the validated mode 9 output protocol.
+// 15 = mode 12 with packed BF16 SiLU(G) retained across U, then one H output.
 // Mode 7 was an experimental named-barrier control, withdrawn after racecheck.
 template <int Chunks, int Stages, int OutputMode = 0>
 struct KStageConfig {
@@ -40,9 +41,10 @@ struct KStageConfig {
   using Mma = decltype(make_tiled_mma(SM90_64x128x32_F32E4M3E4M3_SS_TN<>{},
       cute::Layout<Shape<_2, _1, _1>>{}));
   using Pipeline = cutlass::PipelineTmaAsync<Stages>;
-  static constexpr bool DirectDesc = OutputMode == 12 || OutputMode == 14;
+  static constexpr bool FusedSilu = OutputMode == 15;
+  static constexpr bool DirectDesc = OutputMode == 12 || OutputMode == 14 || FusedSilu;
   static constexpr bool EarlyScale = OutputMode == 13 || OutputMode == 14;
-  static constexpr bool UniformDesc = OutputMode >= 11 && OutputMode <= 14;
+  static constexpr bool UniformDesc = OutputMode >= 11 && OutputMode <= 15;
   static constexpr bool SingleOutputArrive = OutputMode == 10;
   static constexpr bool WgScales = OutputMode == 9 || SingleOutputArrive || UniformDesc;
   static constexpr bool WgOutput = OutputMode == 6 || OutputMode == 8 || WgScales;
@@ -84,6 +86,35 @@ CUTE_DEVICE float kstage_ld_scale(float const* ptr) {
   float value;
   asm volatile("ld.shared.f32 %0, [%1];" : "=f"(value) : "l"(__cvta_generic_to_shared(ptr)));
   return value;
+}
+
+// Match the existing BF16 FFN boundaries: GEMM -> BF16 -> clamp -> SiLU
+// -> BF16 -> multiply -> BF16. The packed gate needs 32 registers, not 64.
+__device__ __forceinline__ float kstage_gate_activation(float x) {
+  x = fminf(__bfloat162float(__float2bfloat16_rn(x)), 10.0f);
+  return __fdividef(x, 1.0f + __expf(-x));
+}
+__device__ __forceinline__ float kstage_up_value(float x) {
+  return fminf(fmaxf(__bfloat162float(__float2bfloat16_rn(x)), -10.0f), 10.0f);
+}
+
+__global__ void kstage_swiglu_bf16(const __nv_bfloat16* g, const __nv_bfloat16* u,
+                                 __nv_bfloat16* h, int m, int n, int stride) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < m * n) {
+    int src = (i / n) * stride + i % n;
+    float gate = __bfloat162float(__float2bfloat16_rn(kstage_gate_activation(__bfloat162float(g[src]))));
+    h[i] = __float2bfloat16_rn(gate * kstage_up_value(__bfloat162float(u[src])));
+  }
+}
+
+extern "C" int gemm_kstage_swiglu(const void* g, const void* u, void* h,
+                                   int m, int n, int stride, cudaStream_t stream) {
+  if (!g || !u || !h || m <= 0 || n <= 0 || stride < n) return cudaErrorInvalidValue;
+  kstage_swiglu_bf16<<<(m * n + 255) / 256, 256, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(g), static_cast<const __nv_bfloat16*>(u),
+      static_cast<__nv_bfloat16*>(h), m, n, stride);
+  return cudaGetLastError();
 }
 
 // Output participants execute different producer/consumer code paths, so use
@@ -166,6 +197,7 @@ __global__ __launch_bounds__(384) void gemm_kstage(
           auto tile = tile_coord<true>(task, mm, nn);
 #pragma unroll
           for (int kind = 0; kind < 2; ++kind) {
+            if constexpr (C::FusedSilu) if (kind == 0) continue;
 #pragma unroll
             for (int owner = 0; owner < 2; ++owner) {
               if (elected) {
@@ -286,6 +318,7 @@ __global__ __launch_bounds__(384) void gemm_kstage(
     auto a_desc = ra.data().desc_, b_desc = rb.data().desc_;
     const uint32_t a_base_lo = a_desc.reg32_[0], b_base_lo = b_desc.reg32_[0];
     auto part = thr.make_fragment_C(coord), acc = thr.make_fragment_C(coord);
+    uint32_t gate_packed[C::FusedSilu ? 32 : 1];
     static_assert(size(part) == 64);
     typename Pipeline::PipelineState state;
     bool output_pending = false;
@@ -392,6 +425,24 @@ __global__ __launch_bounds__(384) void gemm_kstage(
             pipe.consumer_release(state);
             ++state;
             next_full = pipe.consumer_try_wait(state, k + Chunks >= nk);
+          }
+        }
+        if constexpr (C::FusedSilu) {
+          if (kind == 0) {
+#pragma unroll
+            for (int i = 0; i < 64; i += 2) {
+              __nv_bfloat162 pair = __floats2bfloat162_rn(
+                  kstage_gate_activation(acc(i)), kstage_gate_activation(acc(i + 1)));
+              gate_packed[i / 2] = *reinterpret_cast<uint32_t*>(&pair);
+            }
+            continue;  // No G output grant, shared store, or TMA transaction.
+          }
+#pragma unroll
+          for (int i = 0; i < 64; i += 2) {
+            __nv_bfloat162 pair = *reinterpret_cast<__nv_bfloat162*>(&gate_packed[i / 2]);
+            float2 gate = __bfloat1622float2(pair);
+            acc(i) = gate.x * kstage_up_value(acc(i));
+            acc(i + 1) = gate.y * kstage_up_value(acc(i + 1));
           }
         }
         if constexpr (C::WgOutput) {
@@ -517,7 +568,7 @@ int launch_kstage(const GemmKStageArgs& a, cudaStream_t stream) {
   };
   if (encode(&ts, a.sx_transposed, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, a.m, nk, pm * 4, 128, 1,
              CU_TENSOR_MAP_SWIZZLE_NONE) != CUDA_SUCCESS ||
-      encode(&og, a.gate, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a.n, a.m, a.n * 2, 64, C::WgOutput ? 64 : 128,
+      encode(&og, C::FusedSilu ? a.up : a.gate, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a.n, a.m, a.n * 2, 64, C::WgOutput ? 64 : 128,
              CU_TENSOR_MAP_SWIZZLE_128B) != CUDA_SUCCESS ||
       encode(&ou, a.up, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a.n, a.m, a.n * 2, 64, C::WgOutput ? 64 : 128,
              CU_TENSOR_MAP_SWIZZLE_128B) != CUDA_SUCCESS) return cudaErrorInvalidValue;
@@ -536,7 +587,7 @@ int launch_kstage(const GemmKStageArgs& a, cudaStream_t stream) {
 
 extern "C" int gemm_kstage_run(const GemmKStageArgs* a, int variant, cudaStream_t stream) {
   if (!a || a->m <= 0 || a->n <= 0 || a->d <= 0 || a->n % 128 || a->d % 128 ||
-      !a->gate || !a->up || !a->sx_transposed) return cudaErrorInvalidValue;
+      (!a->gate && variant != 19) || !a->up || !a->sx_transposed) return cudaErrorInvalidValue;
   switch (variant) {
     case 0: return launch_kstage<1, 5>(*a, stream);
     case 1: return launch_kstage<1, 6>(*a, stream);
@@ -556,6 +607,7 @@ extern "C" int gemm_kstage_run(const GemmKStageArgs* a, int variant, cudaStream_
     case 16: return launch_kstage<2, 3, 12>(*a, stream);
     case 17: return launch_kstage<2, 3, 13>(*a, stream);
     case 18: return launch_kstage<2, 3, 14>(*a, stream);
+    case 19: return launch_kstage<2, 3, 15>(*a, stream);
     default: return cudaErrorInvalidValue;
   }
 }
