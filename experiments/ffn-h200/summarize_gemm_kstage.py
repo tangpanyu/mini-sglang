@@ -54,6 +54,8 @@ def main():
                 "k256_s2_producer_handoff": (2, 2, 4),
                 "k256_s2_consumer_half_output": (2, 2, 5),
                 "k256_s3_consumer_half_output": (2, 3, 5),
+                "k256_s3_wg_mbarrier": (2, 3, 6),
+                "k256_s3_wg_mbarrier_uniform": (2, 3, 8),
             }[label]
             assert a.name() == "gemm_kstage"
             region = next(r for r in patch["kernels"] if (r["chunks"], r["stages"], r.get("output_mode", 0)) == (chunks, stages, mode))
@@ -71,8 +73,13 @@ def main():
         print(i, label, "us", values["gpu__time_duration.sum"]/1000,
               "tensor_elapsed", values["sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed"])
     controls = [r for r in rows if r["variant"].startswith(("k128_", "k256_"))]
-    for key in ("QGMMA", "FFMA", "FMUL", "WARPGROUP.DEPBAR", "UTMALDG", "UTMASTG"):
+    for key in ("QGMMA", "FFMA", "FMUL", "WARPGROUP.DEPBAR", "UTMALDG"):
         assert len({r["opcode_counts"][key] for r in controls}) == 1, key
+    # WG output has four 64x64 stores per tile; old paths have two 128x64 stores.
+    # Normalize to copied BF16 elements instead of asserting identical op counts.
+    assert len({r["opcode_counts"]["UTMASTG"] *
+                (4096 if r["variant"].startswith("k256_s3_wg_mbarrier") else 8192)
+                for r in controls}) == 1
     aggregate = {}
     for label in dict.fromkeys(order):
         selected = [r for r in rows if r["variant"] == label]
@@ -83,7 +90,8 @@ def main():
     (directory/"ncu-analysis.json").write_text(json.dumps({
         "report": args.report.name, "actions": rows, "aggregate": aggregate,
         "captured_sass_and_source_verified": True, "real_output_tma_verified": True,
-        "equal_control_arithmetic_and_tma_counts": True, "clock_control": "none"}, indent=2)+"\n")
+        "equal_control_arithmetic_and_input_tma_counts": True,
+        "equal_output_tma_elements": True, "clock_control": "none"}, indent=2)+"\n")
 
 
 if __name__ == "__main__":

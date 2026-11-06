@@ -65,6 +65,27 @@ REVISIONS = {
     },
 }
 
+# Fixed WG output ownership, with the input loader and output issuer in different
+# warps. All twenty old full/tail kernels are byte-identical to half-output v1.
+REVISIONS["8a4271121ab0964b434f7723e3191ea9d30be5ff986ed864bfd407a201d582d8"] = {
+    **REVISIONS["7b7a4c59a7a0e1aadd923abc217fdd697ff14a73bbcbdf2803b560d6cd9fbba0"],
+    (2, 3, 6): [(0x19b0, 3), (0x2150, 3), (0x3260, 3), (0x39b0, 3)],
+    (2, 3, 7): [(0x1920, 4), (0x2010, 3), (0x3140, 4), (0x3880, 3)],
+}
+# V2 removes the named-barrier candidate after racecheck rejected that control.
+# The remaining 22 full/tail kernel text sections are byte-identical to V1.
+REVISIONS["be416cf6af9a07152b7f7e7620359a494af1b1ba7bbe32a82c82a9e881731588"] = {
+    config: regions for config, regions in
+    REVISIONS["8a4271121ab0964b434f7723e3191ea9d30be5ff986ed864bfd407a201d582d8"].items()
+    if config != (2, 3, 7)
+}
+# Same mbarrier protocol with a warp-uniform WG index. The first U wave is
+# already interleaved; one G window also prepares the next descriptor in UR12.
+REVISIONS["d72f138b6cfa7fb3a904326869f8d41921ea61e438c0119320010957f8c58220"] = {
+    **REVISIONS["be416cf6af9a07152b7f7e7620359a494af1b1ba7bbe32a82c82a9e881731588"],
+    (2, 3, 8): [(0x1a80, 5), (0x2160, 3), (0x3960, 3)],
+}
+
 
 def parse(text):
     return {int(pc, 16): op.strip() for pc, op in
@@ -117,8 +138,16 @@ def main():
             if count == 4:
                 # Reuses R6 after FMUL; preserve that ordering. Q4 reads the
                 # uniform descriptors and R24..R87, so it can precede all three.
-                assert span[2] in ("VIADD R6, R155, UR7", "VIADD R6, R155, UR9")
-            if count == 5:
+                assert span[2] in ("VIADD R6, R155, UR7", "VIADD R6, R155, UR9",
+                                   "VIADD R2, R154, UR7", "VIADD R22, R159, UR6")
+            prepares_other_descriptor = count == 5 and span[3].startswith("R2UR ")
+            if prepares_other_descriptor:
+                # These two instructions build the next A descriptor in UR12.
+                # Q4 reads UR20..23, so it may move before them. Their original
+                # VIADD -> R2UR spacing remains unchanged after the rotation.
+                assert span[2:4] == ["VIADD R2, R154, UR7", "R2UR UR12, R2"]
+                assert "gdesc[UR20]" in span[-1]
+            elif count == 5:
                 assert span[2] in ("VIADD R4, R154, UR7", "VIADD R4, R154, UR9")
                 assert span[3] == "LOP3.LUT R154, R4.reuse, 0x2, RZ, 0xfc, !PT"
             high = struct.unpack_from("<QQ", raw, start + pc + (count - 1) * 16)[1]
@@ -132,8 +161,8 @@ def main():
                 allowed.update(range(start + new_pc, start + new_pc + 16))
                 mapping.append({"from_pc": hex(old_pc), "to_pc": hex(new_pc),
                                     "encoding": encoded.hex(), "sass": ops[old_pc]})
-            if count in (4, 5):
-                register = "R6" if count == 4 else "R4"
+            if count in (4, 5) and not prepares_other_descriptor:
+                register = re.match(r"VIADD (R\d+),", span[2])[1]
                 descriptor = re.search(r"gdesc\[(UR\d+)\]", span[-1])[1]
                 assert ops[pc + count*16] == f"R2UR {descriptor}, {register}"
                 # Originally VIADD(stall=1), Q4(stall=4), R2UR. Moving Q4 away

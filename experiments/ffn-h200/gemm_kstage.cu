@@ -16,6 +16,9 @@ using Bf16 = cutlass::bfloat16_t;
 // 2 = separate output, deferred wait; 3 = deferred wait with two issuing threads.
 // 4 = separate output, producer store with READY/FREE arrive-sync handoffs.
 // 5 = one consumer issuer reuses a 16 KiB buffer for the two N64 halves.
+// 6 = warp 9 stores WG0 then WG1 through one 16 KiB slot using mbarriers.
+// 8 = same protocol, explicitly broadcast the WG index within each warp.
+// Mode 7 was an experimental named-barrier control, withdrawn after racecheck.
 template <int Chunks, int Stages, int OutputMode = 0>
 struct KStageConfig {
   static_assert(Chunks == 1 || Chunks == 2);
@@ -29,7 +32,10 @@ struct KStageConfig {
   using Mma = decltype(make_tiled_mma(SM90_64x128x32_F32E4M3E4M3_SS_TN<>{},
       cute::Layout<Shape<_2, _1, _1>>{}));
   using Pipeline = cutlass::PipelineTmaAsync<Stages>;
-  static constexpr int OutputElements = 128 * (OutputMode == 5 ? 64 : 128);
+  static constexpr bool WgOutput = OutputMode == 6 || OutputMode == 8;
+  using WgOutputLayout = decltype(as_position_independent_swizzle_layout(
+      tile_to_shape(GMMA::Layout_K_SW128_Atom<Bf16>{}, Shape<_64, _64>{})));
+  static constexpr int OutputElements = 128 * (OutputMode == 5 || WgOutput ? 64 : 128);
   struct InputStorage {
     alignas(1024) Fp8 x[cosize_v<Layout>];
     alignas(1024) Fp8 w[cosize_v<Layout>];
@@ -41,7 +47,13 @@ struct KStageConfig {
     // Zero swizzle base phase, matching the position-independent OutputLayout.
     alignas(1024) Bf16 output[OutputElements];
   };
-  using Storage = std::conditional_t<OutputMode == 0, InputStorage, SeparateStorage>;
+  struct WgOutputStorage : InputStorage {
+    // Control words fit into InputStorage's alignment padding.
+    alignas(8) cutlass::arch::ClusterBarrier grant[2], filled;
+    alignas(1024) Bf16 output[OutputElements];
+  };
+  using Storage = std::conditional_t<WgOutput, WgOutputStorage,
+      std::conditional_t<OutputMode == 0, InputStorage, SeparateStorage>>;
   static_assert(sizeof(Storage) <= 227 * 1024);
 };
 
@@ -82,6 +94,7 @@ __global__ __launch_bounds__(384) void gemm_kstage(
   extern __shared__ __align__(1024) unsigned char buffer[];
   auto& sm = *reinterpret_cast<typename C::Storage*>(buffer);
   int wg = threadIdx.x / 128;
+  if constexpr (OutputMode == 8) wg = __shfl_sync(0xffffffff, wg, 0);
   bool elected = elect_one_sync();
   bool leader = threadIdx.x % 128 < 32 && elected;
   typename Pipeline::Params pp{};
@@ -93,6 +106,13 @@ __global__ __launch_bounds__(384) void gemm_kstage(
   // All K128 X/W/scale copies in a K256 stage complete the same full barrier.
   pp.transaction_bytes = Chunks * (2 * 128 * 128 + 128 * sizeof(float));
   Pipeline pipe(sm.pipeline, pp, Shape<_1, _1, _1>{});
+  if constexpr (C::WgOutput) {
+    if (threadIdx.x == 256) {
+      sm.grant[0].init(1);
+      sm.grant[1].init(1);
+      sm.filled.init(128);  // Pure thread arrivals; transaction count stays zero.
+    }
+  }
   __syncthreads();
   auto sx = make_tensor(make_smem_ptr(sm.x), typename C::Layout{});
   auto sw = make_tensor(make_smem_ptr(sm.w), typename C::Layout{});
@@ -106,6 +126,38 @@ __global__ __launch_bounds__(384) void gemm_kstage(
   bool store_issuer = threadIdx.x < (OutputMode == 3 ? 2 : 1);
   if (wg == 2) {
     cutlass::arch::warpgroup_reg_dealloc<40>();
+    if constexpr (C::WgOutput) {
+      if (threadIdx.x >= 288 && threadIdx.x < 320) {
+        // Keep the bulk-group issuer separate from the input pipeline leader:
+        // input producer_acquire must not block output grants (or vice versa).
+        uint32_t filled_phase = 0;
+        for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
+          auto tile = tile_coord<true>(task, mm, nn);
+#pragma unroll
+          for (int kind = 0; kind < 2; ++kind) {
+#pragma unroll
+            for (int owner = 0; owner < 2; ++owner) {
+              if (elected) {
+                sm.grant[owner].arrive();
+                sm.filled.wait(filled_phase);
+                filled_phase ^= 1;
+                const auto* desc = kind == 0 ? &og : &ou;
+                SM90_TMA_STORE_2D::copy(desc, output,
+                    tile.n * 128, tile.m * 128 + owner * 64);
+                SM90_TMA_STORE_2D::copy(desc, output + 64 * 64,
+                    tile.n * 128 + 64, tile.m * 128 + owner * 64);
+                tma_store_arrive();
+                tma_store_wait<0>();  // Finish source reads before the next grant.
+              }
+              // Keep the output warp together across successive handoffs.
+              __syncwarp();
+            }
+          }
+        }
+        if (elected) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
+        return;
+      }
+    }
     if (threadIdx.x >= 288) return;
     auto state = cutlass::make_producer_start_state<Pipeline>();
     auto mx = tx.get_tma_tensor(make_shape(a.m, a.d));
@@ -192,6 +244,7 @@ __global__ __launch_bounds__(384) void gemm_kstage(
     static_assert(size(part) == 64);
     typename Pipeline::PipelineState state;
     bool output_pending = false;
+    uint32_t grant_phase = 0;
     for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
       auto tile = tile_coord<true>(task, mm, nn);
 #pragma unroll
@@ -243,6 +296,22 @@ __global__ __launch_bounds__(384) void gemm_kstage(
             ++state;
             next_full = pipe.consumer_try_wait(state, k + Chunks >= nk);
           }
+        }
+        if constexpr (C::WgOutput) {
+          sm.grant[wg].wait(grant_phase);
+          grant_phase ^= 1;
+#pragma unroll
+          for (int i = 0; i < size(acc); i += 2) {
+            int row = get<0>(coord(i)) - wg * 64, col = get<1>(coord(i));
+            int offset = (col / 64) * (64 * 64) + typename C::WgOutputLayout{}(row, col % 64);
+            *reinterpret_cast<__nv_bfloat162*>(output + offset) =
+                __floats2bfloat162_rn(acc(i), acc(i + 1));
+          }
+          tma_store_fence();  // Every writer publishes to the TMA async proxy.
+          sm.filled.arrive();
+          // The shared copy now owns the result; registers can be reused without
+          // waiting for S2G. The output issuer releases the slot after wait.read.
+          continue;
         }
         if constexpr (OutputMode == 5) {
 #pragma unroll
@@ -315,7 +384,7 @@ __global__ __launch_bounds__(384) void gemm_kstage(
     // .read only releases the shared source; also drain global writes on exit.
     if constexpr (OutputMode == 4) {
       if (output_pending) output_sync<288, 10>();
-    } else if constexpr (OutputMode != 0)
+    } else if constexpr (OutputMode != 0 && !C::WgOutput)
       if (store_issuer) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
   }
 }
@@ -342,9 +411,9 @@ int launch_kstage(const GemmKStageArgs& a, cudaStream_t stream) {
   };
   if (encode(&ts, a.sx_transposed, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, a.m, nk, pm * 4, 128, 1,
              CU_TENSOR_MAP_SWIZZLE_NONE) != CUDA_SUCCESS ||
-      encode(&og, a.gate, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a.n, a.m, a.n * 2, 64, 128,
+      encode(&og, a.gate, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a.n, a.m, a.n * 2, 64, C::WgOutput ? 64 : 128,
              CU_TENSOR_MAP_SWIZZLE_128B) != CUDA_SUCCESS ||
-      encode(&ou, a.up, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a.n, a.m, a.n * 2, 64, 128,
+      encode(&ou, a.up, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a.n, a.m, a.n * 2, 64, C::WgOutput ? 64 : 128,
              CU_TENSOR_MAP_SWIZZLE_128B) != CUDA_SUCCESS) return cudaErrorInvalidValue;
   kstage_transpose_scales<<<dim3((nk + 31) / 32, (a.m + 31) / 32), dim3(32, 8), 0, stream>>>(
       a.sx, a.sx_transposed, a.m, nk, pm);
@@ -373,6 +442,8 @@ extern "C" int gemm_kstage_run(const GemmKStageArgs* a, int variant, cudaStream_
     case 7: return launch_kstage<2, 2, 4>(*a, stream);
     case 8: return launch_kstage<2, 2, 5>(*a, stream);
     case 9: return launch_kstage<2, 3, 5>(*a, stream);
+    case 10: return launch_kstage<2, 3, 6>(*a, stream);
+    case 12: return launch_kstage<2, 3, 8>(*a, stream);
     default: return cudaErrorInvalidValue;
   }
 }
