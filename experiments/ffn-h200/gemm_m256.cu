@@ -172,7 +172,9 @@ CUTE_DEVICE void m256_compute(GemmKStageArgs const& a, typename C::Storage& sm,
   }
 }
 
-template<int UChunks>
+#include "m256_rotation.cuh"
+
+template<int UChunks, int Schedule = 0>
 __global__ __launch_bounds__(384) void gemm_m256(
     GemmKStageArgs a, __grid_constant__ const TmaDescriptor xg,
     __grid_constant__ const TmaDescriptor xu, __grid_constant__ const TmaDescriptor wgmap,
@@ -273,7 +275,10 @@ __global__ __launch_bounds__(384) void gemm_m256(
     auto bu = descriptor(sm.arena + 96 * 1024, false);
     typename GP::PipelineState gs; typename UP::PipelineState us;
     uint32_t grant_phase = 0;
-    for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
+    if constexpr (Schedule != 0) {
+      m256_rotated_consumer<Schedule,UChunks,C>(a, sm, gp, gs, up, us, wg, leader,
+          tasks, mm, nn, nk, coord, ad, bg, bu, grant_phase);
+    } else for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
       auto tile = tile_coord<true>(task, mm, nn);
       uint32_t gate[64];
       {
@@ -318,7 +323,7 @@ __global__ __launch_bounds__(384) void gemm_m256(
   }
 }
 
-template<int UChunks>
+template<int UChunks, int Schedule = 0>
 int launch_m256(GemmKStageArgs const& a, cudaStream_t stream) {
   using C = M256Config<UChunks>;
   int nk = a.d / 128, pm = (a.m + 3) / 4 * 4;
@@ -339,10 +344,10 @@ int launch_m256(GemmKStageArgs const& a, cudaStream_t stream) {
       encode(out,a.up,CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,a.n,a.m,a.n*2,64,64,CU_TENSOR_MAP_SWIZZLE_128B)) return cudaErrorInvalidValue;
   kstage_transpose_scales<<<dim3((nk+31)/32,(a.m+31)/32),dim3(32,8),0,stream>>>(a.sx,a.sx_transposed,a.m,nk,pm);
   auto err = cudaGetLastError(); if (err != cudaSuccess) return err;
-  err = cudaFuncSetAttribute(gemm_m256<UChunks>,cudaFuncAttributeMaxDynamicSharedMemorySize,sizeof(typename C::Storage));
+  err = cudaFuncSetAttribute(gemm_m256<UChunks,Schedule>,cudaFuncAttributeMaxDynamicSharedMemorySize,sizeof(typename C::Storage));
   if (err != cudaSuccess) return err;
   int tasks = (a.m+255)/256 * (a.n/128);
-  gemm_m256<UChunks><<<tasks < 132 ? tasks : 132,384,sizeof(typename C::Storage),stream>>>(a,xg,xu,wg,wu,sg,su,out);
+  gemm_m256<UChunks,Schedule><<<tasks < 132 ? tasks : 132,384,sizeof(typename C::Storage),stream>>>(a,xg,xu,wg,wu,sg,su,out);
   return cudaGetLastError();
 }
 
@@ -350,5 +355,7 @@ extern "C" int gemm_kstage_run(GemmKStageArgs const* a, int variant, cudaStream_
   if (!a || a->m<=0 || a->d<=0 || a->n<=0 || a->d%128 || a->n%128 || !a->sx_transposed || !a->up) return cudaErrorInvalidValue;
   if (variant == 0) return launch_m256<1>(*a,stream);
   if (variant == 1) return launch_m256<2>(*a,stream);
+  if (variant == 2) return launch_m256<2,1>(*a,stream); // Previous epilogue at the next wave's head.
+  if (variant == 3) return launch_m256<2,2>(*a,stream); // Explicitly issue Q before the epilogue.
   return cudaErrorInvalidValue;
 }

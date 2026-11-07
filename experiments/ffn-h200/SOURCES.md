@@ -1,5 +1,9 @@
 # 来源与对照口径
 
+`m256_rotation.cuh` 是本地 M256 融合核的循环旋转对照，不是 DeepGEMM 移植。独立 `libgemm_m256.so` 的 variant2/3 分别将上一组完整结果的后处理放在下一组源码开头、或四条 WGMMA 提交之后；最终机器指令次序仍由 ptxas 决定。G0 的 BF16 打包移入 G1 最后一组，G1 打包移入 U0 首组，SiLU 分批放进 U 计算；U0 完整后处理移入 U1 首组，U1 后处理移入下一 task 的 G 首组，最后单独补写。原 K128 scale promotion 保持在 `part` 复用前，数值边界、输入 stage 数和单 16KiB 输出仲裁协议不变。首末 stage 特化和首 K 直接初始化累加器用于结束旧寄存器的生命周期；仅 K256 第二半保留越界分支。variant0/1 保留原算法，没有手改这些新核的 SASS。
+
+`bench_m256_rotation.py`、`modal_m256_rotation.py`、`summarize_m256_rotation.py` 对比上述两版、冻结的 M256 v6、原融合19及固定 DeepGEMM+vLLM。Graph 是含 scale 准备和 SwiGLU 的 BF16 前半段，不含 Wdown。三项 sanitizer、奇数 K128/短 K、M 尾部、persistent 多 task、最终补写、Graph scale 修改和主尺寸逐位对照作为性能采集门槛；构建、源码、下载报告和捕获的关键 SASS 均核对哈希或指令。沿用下文第三方版本及许可证，不把 source-head 或 issue-first 的名字当作硬件重叠或加速证明。
+
 `gemm_m256.cu` 新增独立融合候选，沿用本目录 CuTe MMA、BF16 clamp/SiLU 边界与 tile 顺序。导出兼容 `GemmKStageArgs` 的 `gemm_kstage_run`，但此独立动态库的 variant0/1 专指 G M256/K128/S4 + 两次 U M128/K128/S6 或 K256/S3，不能混用旧库编号。G 两波共128个FP32累加器，转SiLU后显式打包64个uint32；U每波复用64个FP32累加器和64个part。输入arena在G/U之间别名复用，全部旧empty完成才改布局；两个pipe控制状态独立且跨task连续。新输出协议为ready[2]→单输出warp仲裁→grant[owner]→128次filled→TMA wait.read，metadata在grant前快照，单16KiB槽无CAS；双方未就绪时64ns nanosleep。该协议为本地实现，不是复制DeepGEMM输出调度。新代码只使用PTX和CuTe，没有手补新库SASS；四组UR descriptor以最终SASS为准。
 
 `bench_m256_front_half.py`、`modal_m256_front_half.py`、`summarize_m256_front_half.py` 使用同轮完整前半段Graph与单独NCU主核口径，对照原融合19、固定DeepGEMM+vLLM以及CUTLASS M256+vLLM。继承下文公开源码版本/许可证；三项sanitizer和相同构建hash验证后才允许采集，保留忙轮询构建作同步消融。不能把这些有限候选比较称为穷举SOTA。
