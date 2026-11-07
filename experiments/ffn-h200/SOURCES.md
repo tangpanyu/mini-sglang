@@ -1,5 +1,7 @@
 # 来源与对照口径
 
+`build_instruction_probe.py` / `modal_instruction_probe.py` / `summarize_instruction_probe.py` 是本地 SM90a 指令依赖和重叠微基准。生成独立 CUDA 可执行程序，普通链测 FFMA/FMUL/FADD、EX2、RCP+FADD、BF16x2、整数与共享指针追踪；WGMMA 使用 PTX `m64n128k32.f32.e4m3.e4m3`，SW128 descriptor 的位定义与现有 CuTe 内核一致。没有复制第三方 GEMM 内核，也不改变正式 FFN。借用本仓库 `patch_v10_scale_sass.py` 的 ELF 读取器，对重复函数的 Q 顺序作局部二进制对照，保留物理寄存器、所有算术及不缩短非 Q 固定延迟的控制位。结果是特定编译序列的有效周期，并非 NVIDIA 保证的 ISA latency；近似 SiLU 不包括正式后处理全部 BF16/clamp/特殊值分支，两个 WG 也不等于完整流水中的占用率。
+
 `m256_rotation.cuh` 是本地 M256 融合核的循环旋转对照，不是 DeepGEMM 移植。独立 `libgemm_m256.so` 的 variant2/3 分别将上一组完整结果的后处理放在下一组源码开头、或四条 WGMMA 提交之后；最终机器指令次序仍由 ptxas 决定。G0 的 BF16 打包移入 G1 最后一组，G1 打包移入 U0 首组，SiLU 分批放进 U 计算；U0 完整后处理移入 U1 首组，U1 后处理移入下一 task 的 G 首组，最后单独补写。原 K128 scale promotion 保持在 `part` 复用前，数值边界、输入 stage 数和单 16KiB 输出仲裁协议不变。首末 stage 特化和首 K 直接初始化累加器用于结束旧寄存器的生命周期；仅 K256 第二半保留越界分支。variant0/1 保留原算法，没有手改这些新核的 SASS。
 
 `bench_m256_rotation.py`、`modal_m256_rotation.py`、`summarize_m256_rotation.py` 对比上述两版、冻结的 M256 v6、原融合19及固定 DeepGEMM+vLLM。Graph 是含 scale 准备和 SwiGLU 的 BF16 前半段，不含 Wdown。三项 sanitizer、奇数 K128/短 K、M 尾部、persistent 多 task、最终补写、Graph scale 修改和主尺寸逐位对照作为性能采集门槛；构建、源码、下载报告和捕获的关键 SASS 均核对哈希或指令。沿用下文第三方版本及许可证，不把 source-head 或 issue-first 的名字当作硬件重叠或加速证明。
