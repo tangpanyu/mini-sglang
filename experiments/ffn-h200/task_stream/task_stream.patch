@@ -1,0 +1,345 @@
+--- a/gemm_kstage.cu
++++ b/gemm_kstage.cu
+@@ -145,7 +145,7 @@
+     if (row < m && k + j < nk) dst[size_t(k + j) * pm + row] = tile[threadIdx.x][threadIdx.y + j];
+ }
+ 
+-template <int Chunks, int Stages, bool Tail, int OutputMode, class Tma>
++template <int Chunks, int Stages, bool Tail, int OutputMode, class Tma, int IoUnroll, int MathUnroll>
+ __global__ __launch_bounds__(384) void gemm_kstage(
+     GemmKStageArgs a, __grid_constant__ const Tma tx,
+     __grid_constant__ const Tma tg, __grid_constant__ const Tma tu,
+@@ -193,6 +193,7 @@
+         // Keep the bulk-group issuer separate from the input pipeline leader:
+         // input producer_acquire must not block output grants (or vice versa).
+         uint32_t filled_phase = 0;
++#pragma unroll IoUnroll
+         for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
+           auto tile = tile_coord<true>(task, mm, nn);
+ #pragma unroll
+@@ -229,6 +230,7 @@
+     auto cx = tx.get_slice(Int<0>{}), cg = tg.get_slice(Int<0>{}), cu = tu.get_slice(Int<0>{});
+     auto xd = cx.partition_D(sx), gd = cg.partition_D(sw), ud = cu.partition_D(sw);
+     bool output_pending = false;
++#pragma unroll IoUnroll
+     for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
+       auto tile = tile_coord<true>(task, mm, nn);
+       auto xs = cx.partition_S(local_tile(mx, Shape<_128, _128>{}, make_coord(tile.m, _)));
+@@ -325,6 +327,7 @@
+     uint32_t grant_phase = 0;
+     float* sg = sm.sg + (C::WgScales ? wg * 256 : 0);
+     float* su = sm.su + (C::WgScales ? wg * 256 : 0);
++#pragma unroll MathUnroll
+     for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
+       auto tile = tile_coord<true>(task, mm, nn);
+ #pragma unroll
+@@ -546,7 +549,7 @@
+   }
+ }
+ 
+-template <int Chunks, int Stages, int OutputMode = 0>
++template <int Chunks, int Stages, int OutputMode, int IoUnroll, int MathUnroll>
+ int launch_kstage(const GemmKStageArgs& a, cudaStream_t stream) {
+   using C = KStageConfig<Chunks, Stages, OutputMode>;
+   auto layout = typename C::Layout{}(_, _, 0);
+@@ -576,8 +579,8 @@
+       a.sx, a.sx_transposed, a.m, nk, pm);
+   auto err = cudaGetLastError();
+   if (err != cudaSuccess) return err;
+-  auto kernel = nk % Chunks ? gemm_kstage<Chunks, Stages, true, OutputMode, decltype(tx)> :
+-                              gemm_kstage<Chunks, Stages, false, OutputMode, decltype(tx)>;
++  auto kernel = nk % Chunks ? gemm_kstage<Chunks, Stages, true, OutputMode, decltype(tx), IoUnroll, MathUnroll> :
++                              gemm_kstage<Chunks, Stages, false, OutputMode, decltype(tx), IoUnroll, MathUnroll>;
+   err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(typename C::Storage));
+   if (err != cudaSuccess) return err;
+   int tasks = ((a.m + 127) / 128) * (a.n / 128);
+@@ -587,27 +590,13 @@
+ 
+ extern "C" int gemm_kstage_run(const GemmKStageArgs* a, int variant, cudaStream_t stream) {
+   if (!a || a->m <= 0 || a->n <= 0 || a->d <= 0 || a->n % 128 || a->d % 128 ||
+-      (!a->gate && variant != 19) || !a->up || !a->sx_transposed) return cudaErrorInvalidValue;
++      !a->up || !a->sx_transposed) return cudaErrorInvalidValue;
+   switch (variant) {
+-    case 0: return launch_kstage<1, 5>(*a, stream);
+-    case 1: return launch_kstage<1, 6>(*a, stream);
+-    case 2: return launch_kstage<2, 3>(*a, stream);
+-    case 3: return launch_kstage<2, 2>(*a, stream);
+-    case 4: return launch_kstage<2, 2, 1>(*a, stream);
+-    case 5: return launch_kstage<2, 2, 2>(*a, stream);
+-    case 6: return launch_kstage<2, 2, 3>(*a, stream);
+-    case 7: return launch_kstage<2, 2, 4>(*a, stream);
+-    case 8: return launch_kstage<2, 2, 5>(*a, stream);
+-    case 9: return launch_kstage<2, 3, 5>(*a, stream);
+-    case 10: return launch_kstage<2, 3, 6>(*a, stream);
+-    case 12: return launch_kstage<2, 3, 8>(*a, stream);
+-    case 13: return launch_kstage<2, 3, 9>(*a, stream);
+-    case 14: return launch_kstage<2, 3, 10>(*a, stream);
+-    case 15: return launch_kstage<2, 3, 11>(*a, stream);
+-    case 16: return launch_kstage<2, 3, 12>(*a, stream);
+-    case 17: return launch_kstage<2, 3, 13>(*a, stream);
+-    case 18: return launch_kstage<2, 3, 14>(*a, stream);
+-    case 19: return launch_kstage<2, 3, 15>(*a, stream);
++    case 1: return launch_kstage<2, 3, 15, 1, 1>(*a, stream);
++    case 2: return launch_kstage<2, 3, 15, 2, 2>(*a, stream);
++    case 4: return launch_kstage<2, 3, 15, 4, 4>(*a, stream);
++    case 5: return launch_kstage<2, 3, 15, 4, 1>(*a, stream);
++    case 6: return launch_kstage<2, 3, 15, 1, 4>(*a, stream);
+     default: return cudaErrorInvalidValue;
+   }
+ }
+--- a/gemm_m256.cu
++++ b/gemm_m256.cu
+@@ -67,8 +67,19 @@
+ }
+ 
+ 
+-template<int UChunks> struct M256Config {
+-  static constexpr int GStages = 4, UStages = 6 / UChunks;
++enum class GateFeed { Whole, Split, Early, SlotsDrain, SlotsStream, SlotsStreamEarly, SlotsTwoWeights };
++
++template<int UChunks, GateFeed Feed> struct M256Config {
++  static constexpr bool Split = Feed != GateFeed::Whole;
++  static constexpr bool CommonSlots = Feed >= GateFeed::SlotsDrain;
++  static constexpr bool Stream = Feed == GateFeed::SlotsStream || Feed == GateFeed::SlotsStreamEarly;
++  static constexpr bool Early = Feed == GateFeed::Early || Feed == GateFeed::SlotsStreamEarly;
++  static constexpr bool TwoWeights = Feed == GateFeed::SlotsTwoWeights;
++  static constexpr int GStages = CommonSlots ? 3 : 4, UStages = 6 / UChunks;
++  static_assert(!CommonSlots || (UChunks == 2 && GStages == UStages));
++  // Common slots reserve 2 X tiles and 2 W tiles per stage for either phase.
++  static constexpr int WeightBase = GStages * 256 * 128;
++  static constexpr int WeightStride = CommonSlots ? 2 : 1;
+   using GPipe = cutlass::PipelineTmaAsync<GStages>;
+   using UPipe = cutlass::PipelineTmaAsync<UStages>;
+   using Layout = decltype(tile_to_shape(GMMA::Layout_K_SW128_Atom<Fp8>{}, Shape<_128,_128>{}));
+@@ -77,14 +88,15 @@
+   using Mma = decltype(make_tiled_mma(SM90_64x128x32_F32E4M3E4M3_SS_TN<>{},
+       cute::Layout<Shape<_2,_1,_1>>{}));
+   struct Storage {
+-    // G: X[4][256][128], W[4][128][128]. U: X[6][128][128], W[6][128][128].
+-    // Repartition only after all old input stages have been released.
++    // Four-stage G shares its arena with three K256 Up stages after a drain.
++    // Common three-stage variants keep the same per-slot addresses across both.
+     alignas(1024) Fp8 arena[192 * 1024];
+     alignas(128) float sx[1024];
+     float sg[2][256], su[2][256];
+     typename GPipe::SharedStorage gp;
+     typename UPipe::SharedStorage up;
+     cutlass::arch::ClusterBarrier ready[2], grant[2], filled;
++    cutlass::arch::ClusterTransactionBarrier second_x[GStages];
+     int row[2], col[2];
+     alignas(1024) Bf16 output[64 * 128];
+   };
+@@ -115,7 +127,7 @@
+ template<int Waves, int Chunks, int Stages, class C, class Pipe, class State, class Coord, class Acc>
+ CUTE_DEVICE void m256_compute(GemmKStageArgs const& a, typename C::Storage& sm,
+     Pipe& pipe, State& state, int wg, int tn, int nk, Coord const& coord,
+-    GmmaDescriptor ad, GmmaDescriptor bd, Acc& acc) {
++    GmmaDescriptor ad, GmmaDescriptor bd, Acc& acc, uint32_t& second_phases) {
+   constexpr bool Gate = Waves == 2;
+   constexpr int Rows = 128 * Waves;
+   const uint32_t alo = ad.reg32_[0], blo = bd.reg32_[0];
+@@ -144,7 +156,20 @@
+ #pragma unroll
+       for (int wave = 0; wave < Waves; ++wave) {
+         uint32_t aa = alo + ((slot + half) * Rows * 128 + wave * 128 * 128) / 16;
+-        uint32_t bb = blo + (slot + half) * 128 * 128 / 16;
++        if constexpr (Gate && C::Early) {
++          if (wave == 1) {
++            // Up shares the main ring but never uses this second-X barrier.
++            // Count Gate generations independently for each physical slot.
++            if constexpr (C::CommonSlots) {
++              sm.second_x[slot].wait((second_phases >> slot) & 1u);
++              second_phases ^= 1u << slot;
++            } else {
++              sm.second_x[slot].wait(state.phase());
++            }
++          }
++        }
++        int weight_tile = Gate ? slot * C::WeightStride + (C::TwoWeights ? wave : 0) : slot + half;
++        uint32_t bb = blo + weight_tile * 128 * 128 / 16;
+         warpgroup_fence_operand(part);
+         warpgroup_arrive();
+ #pragma unroll
+@@ -174,24 +199,37 @@
+ 
+ #include "m256_rotation.cuh"
+ 
+-template<int UChunks, int Schedule = 0>
++template<int UChunks, GateFeed Feed>
+ __global__ __launch_bounds__(384) void gemm_m256(
+     GemmKStageArgs a, __grid_constant__ const TmaDescriptor xg,
+     __grid_constant__ const TmaDescriptor xu, __grid_constant__ const TmaDescriptor wgmap,
+     __grid_constant__ const TmaDescriptor wumap, __grid_constant__ const TmaDescriptor sgmap,
+     __grid_constant__ const TmaDescriptor sumap, __grid_constant__ const TmaDescriptor outmap) {
+-  using C = M256Config<UChunks>;
++  using C = M256Config<UChunks, Feed>;
+   using GP = typename C::GPipe; using UP = typename C::UPipe;
+   extern __shared__ __align__(1024) unsigned char buffer[];
+   auto& sm = *reinterpret_cast<typename C::Storage*>(buffer);
+   int wg = __shfl_sync(0xffffffff, int(threadIdx.x / 128), 0);
+   bool elected = elect_one_sync();
+   bool leader = threadIdx.x % 128 < 32 && elected;
+-  GP gp(sm.gp, m256_params<GP>(wg, leader, 256 * 128 + 128 * 128 + 256 * 4), Shape<_1,_1,_1>{});
+-  UP up(sm.up, m256_params<UP>(wg, leader, UChunks * (2 * 128 * 128 + 128 * 4)), Shape<_1,_1,_1>{});
++  constexpr int tile_bytes = 128 * 128;
++  constexpr int gate_bytes = (3 - int(C::Early) + int(C::TwoWeights)) * tile_bytes + 256 * sizeof(float);
++  GP gp(sm.gp, m256_params<GP>(wg, leader, gate_bytes), Shape<_1,_1,_1>{});
++  auto& up_storage = [&]() -> typename UP::SharedStorage& {
++    if constexpr (C::CommonSlots) return sm.gp;
++    else return sm.up;
++  }();
++  // A single full/empty ring can use different expected byte counts for G and U.
++  // Only the first pipeline constructor initializes it.
++  UP up(up_storage, m256_params<UP>(wg, leader, UChunks * (2 * tile_bytes + 128 * 4)),
++        Shape<_1,_1,_1>{}, cute::bool_constant<!C::CommonSlots>{});
+   if (threadIdx.x == 256) {
+     for (int i = 0; i < 2; ++i) { sm.ready[i].init(128); sm.grant[i].init(1); }
+     sm.filled.init(128);
++    if constexpr (C::Early) {
++      for (int i = 0; i < C::GStages; ++i) sm.second_x[i].init(1);
++      cutlass::arch::fence_barrier_init();
++    }
+   }
+   __syncthreads();
+   int nk = __shfl_sync(0xffffffff, a.d / 128, 0);
+@@ -235,12 +273,26 @@
+         gp.producer_acquire(gs);
+         auto* bar = gp.producer_get_barrier(gs);
+         int slot = gs.index();
+-        SM90_TMA_LOAD_2D::copy(&xg, bar, hint, sm.arena + slot * 256 * 128, k * 128, tile.m * 256);
+-        SM90_TMA_LOAD_2D::copy(&wgmap, bar, hint, sm.arena + 128 * 1024 + slot * 128 * 128, k * 128, tile.n * 128);
+-        SM90_TMA_LOAD_2D::copy(&sgmap, bar, hint, sm.sx + slot * 256, tile.m * 256, k);
++        auto* x0 = sm.arena + slot * 2 * tile_bytes;
++        auto* w0 = sm.arena + C::WeightBase + slot * C::WeightStride * tile_bytes;
++        int row = tile.m * 256;
++        SM90_TMA_LOAD_2D::copy(&xg, bar, hint, x0, k * 128, row);
++        SM90_TMA_LOAD_2D::copy(&wgmap, bar, hint, w0, k * 128, tile.n * 128);
++        SM90_TMA_LOAD_2D::copy(&sgmap, bar, hint, sm.sx + slot * 256, row, k);
++        if constexpr (C::Split) {
++          auto* second = bar;
++          if constexpr (C::Early) {
++            sm.second_x[slot].arrive_and_expect_tx(tile_bytes);
++            second = reinterpret_cast<uint64_t*>(&sm.second_x[slot]);
++          }
++          SM90_TMA_LOAD_2D::copy(&xg, second, hint, x0 + tile_bytes, k * 128, row + 128);
++          if constexpr (C::TwoWeights)
++            SM90_TMA_LOAD_2D::copy(&wgmap, bar, hint, w0 + tile_bytes, k * 128, tile.n * 128);
++        }
+         ++gs;
+       }
+-      drain_arena<C::GStages>(sm.gp, gs);
++      if constexpr (!C::Stream) drain_arena<C::GStages>(sm.gp, gs);
++      if constexpr (C::CommonSlots) us = gs;
+       for (int wave = 0; wave < 2; ++wave) {
+         for (int k = 0; k < nk; k += UChunks) {
+           up.producer_acquire(us);
+@@ -255,8 +307,10 @@
+           ++us;
+         }
+       }
+-      drain_arena<C::UStages>(sm.up, us);
+-    }
++      if constexpr (!C::Stream) drain_arena<C::UStages>(up_storage, us);
++      if constexpr (C::CommonSlots) gs = us;
++    }
++    if constexpr (C::Stream) drain_arena<C::GStages>(sm.gp, gs);
+   } else {
+     cutlass::arch::warpgroup_reg_alloc<232>();
+     typename C::Mma mma;
+@@ -271,19 +325,16 @@
+       return desc;
+     };
+     auto ad = descriptor(sm.arena, true);
+-    auto bg = descriptor(sm.arena + 128 * 1024, false);
++    auto bg = descriptor(sm.arena + C::WeightBase, false);
+     auto bu = descriptor(sm.arena + 96 * 1024, false);
+     typename GP::PipelineState gs; typename UP::PipelineState us;
+-    uint32_t grant_phase = 0;
+-    if constexpr (Schedule != 0) {
+-      m256_rotated_consumer<Schedule,UChunks,C>(a, sm, gp, gs, up, us, wg, leader,
+-          tasks, mm, nn, nk, coord, ad, bg, bu, grant_phase);
+-    } else for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
++    uint32_t grant_phase = 0, second_phases = 0;
++    for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
+       auto tile = tile_coord<true>(task, mm, nn);
+       uint32_t gate[64];
+       {
+         auto acc = make_tensor<float>(Shape<_64,_2>{});
+-        m256_compute<2,1,C::GStages,C>(a, sm, gp, gs, wg, tile.n, nk, coord, ad, bg, acc);
++        m256_compute<2,1,C::GStages,C>(a, sm, gp, gs, wg, tile.n, nk, coord, ad, bg, acc, second_phases);
+ #pragma unroll
+         for (int wave = 0; wave < 2; ++wave) {
+ #pragma unroll
+@@ -293,10 +344,11 @@
+           }
+         }
+       }
++      if constexpr (C::CommonSlots) us = gs;
+ #pragma unroll
+       for (int wave = 0; wave < 2; ++wave) {
+         auto acc = make_tensor<float>(Shape<_64,_1>{});
+-        m256_compute<1,UChunks,C::UStages,C>(a, sm, up, us, wg, tile.n, nk, coord, ad, bu, acc);
++        m256_compute<1,UChunks,C::UStages,C>(a, sm, up, us, wg, tile.n, nk, coord, ad, bu, acc, second_phases);
+ #pragma unroll
+         for (int i = 0; i < 64; i += 2) {
+           uint32_t packed = gate[wave * 32 + i / 2];
+@@ -319,13 +371,14 @@
+         tma_store_fence();
+         sm.filled.arrive();
+       }
+-    }
+-  }
+-}
+-
+-template<int UChunks, int Schedule = 0>
++      if constexpr (C::CommonSlots) gs = us;
++    }
++  }
++}
++
++template<int UChunks, GateFeed Feed>
+ int launch_m256(GemmKStageArgs const& a, cudaStream_t stream) {
+-  using C = M256Config<UChunks>;
++  using C = M256Config<UChunks, Feed>;
+   int nk = a.d / 128, pm = (a.m + 3) / 4 * 4;
+   alignas(64) TmaDescriptor xg{}, xu{}, wg{}, wu{}, sg{}, su{}, out{};
+   auto encode = [](TmaDescriptor& desc, void const* ptr, CUtensorMapDataType dtype,
+@@ -338,24 +391,29 @@
+   auto fp8 = [&](TmaDescriptor& desc, void const* ptr, int rows, int boxrows) {
+     return encode(desc, ptr, CU_TENSOR_MAP_DATA_TYPE_UINT8, a.d, rows, a.d, 128, boxrows, CU_TENSOR_MAP_SWIZZLE_128B);
+   };
+-  if (fp8(xg,a.x,a.m,256) || fp8(xu,a.x,a.m,128) || fp8(wg,a.wg,a.n,128) || fp8(wu,a.wu,a.n,128) ||
++  if (fp8(xg,a.x,a.m,C::Split ? 128 : 256) || fp8(xu,a.x,a.m,128) || fp8(wg,a.wg,a.n,128) || fp8(wu,a.wu,a.n,128) ||
+       encode(sg,a.sx_transposed,CU_TENSOR_MAP_DATA_TYPE_FLOAT32,a.m,nk,pm*4,256,1,CU_TENSOR_MAP_SWIZZLE_NONE) ||
+       encode(su,a.sx_transposed,CU_TENSOR_MAP_DATA_TYPE_FLOAT32,a.m,nk,pm*4,128,1,CU_TENSOR_MAP_SWIZZLE_NONE) ||
+       encode(out,a.up,CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,a.n,a.m,a.n*2,64,64,CU_TENSOR_MAP_SWIZZLE_128B)) return cudaErrorInvalidValue;
+   kstage_transpose_scales<<<dim3((nk+31)/32,(a.m+31)/32),dim3(32,8),0,stream>>>(a.sx,a.sx_transposed,a.m,nk,pm);
+   auto err = cudaGetLastError(); if (err != cudaSuccess) return err;
+-  err = cudaFuncSetAttribute(gemm_m256<UChunks,Schedule>,cudaFuncAttributeMaxDynamicSharedMemorySize,sizeof(typename C::Storage));
++  err = cudaFuncSetAttribute(gemm_m256<UChunks,Feed>,cudaFuncAttributeMaxDynamicSharedMemorySize,sizeof(typename C::Storage));
+   if (err != cudaSuccess) return err;
+   int tasks = (a.m+255)/256 * (a.n/128);
+-  gemm_m256<UChunks,Schedule><<<tasks < 132 ? tasks : 132,384,sizeof(typename C::Storage),stream>>>(a,xg,xu,wg,wu,sg,su,out);
++  gemm_m256<UChunks,Feed><<<tasks < 132 ? tasks : 132,384,sizeof(typename C::Storage),stream>>>(a,xg,xu,wg,wu,sg,su,out);
+   return cudaGetLastError();
+ }
+ 
+ extern "C" int gemm_kstage_run(GemmKStageArgs const* a, int variant, cudaStream_t stream) {
+   if (!a || a->m<=0 || a->d<=0 || a->n<=0 || a->d%128 || a->n%128 || !a->sx_transposed || !a->up) return cudaErrorInvalidValue;
+-  if (variant == 0) return launch_m256<1>(*a,stream);
+-  if (variant == 1) return launch_m256<2>(*a,stream);
+-  if (variant == 2) return launch_m256<2,1>(*a,stream); // Previous epilogue at the next wave's head.
+-  if (variant == 3) return launch_m256<2,2>(*a,stream); // Explicitly issue Q before the epilogue.
+-  return cudaErrorInvalidValue;
+-}
++  switch (static_cast<GateFeed>(variant)) {
++    case GateFeed::Whole: return launch_m256<2, GateFeed::Whole>(*a, stream);
++    case GateFeed::Split: return launch_m256<2, GateFeed::Split>(*a, stream);
++    case GateFeed::Early: return launch_m256<2, GateFeed::Early>(*a, stream);
++    case GateFeed::SlotsDrain: return launch_m256<2, GateFeed::SlotsDrain>(*a, stream);
++    case GateFeed::SlotsStream: return launch_m256<2, GateFeed::SlotsStream>(*a, stream);
++    case GateFeed::SlotsStreamEarly: return launch_m256<2, GateFeed::SlotsStreamEarly>(*a, stream);
++    case GateFeed::SlotsTwoWeights: return launch_m256<2, GateFeed::SlotsTwoWeights>(*a, stream);
++    default: return cudaErrorInvalidValue;
++  }
++}
