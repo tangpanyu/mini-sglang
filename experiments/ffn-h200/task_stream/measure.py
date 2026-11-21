@@ -22,6 +22,14 @@ VARIANTS = {
     "s3_stream_early": ("gemm_m256", 5), "s3_drain_two_weights": ("gemm_m256", 6),
     "frozen_v6": ("frozen_v6", 1),
 }
+DEFAULT_NAMES = ",".join(VARIANTS)
+VARIANTS.update({
+    "work_control": ("gemm_work_queue", 0),
+    "work_queue": ("gemm_work_queue", 1),
+    "work_queue_math4": ("gemm_work_queue", 2),
+    "work_queue_next": ("gemm_work_queue", 3),
+    "work_local_next": ("gemm_work_queue", 4),
+})
 
 PAIRS = [
     ("m128_loop", "m128_unroll2"),
@@ -31,6 +39,18 @@ PAIRS = [
     ("s3_stream", "s3_stream_early"),
     ("s3_drain", "s3_drain_two_weights"),
     ("m256_whole", "s3_stream"),
+]
+TICKET_PAIRS = [
+    ("m128_loop", "work_control"),
+    ("m128_loop", "m128_math4"),
+    ("work_control", "work_queue"),
+    ("m128_math4", "work_queue_math4"),
+    ("work_queue", "work_queue_math4"),
+    ("work_queue", "work_queue_next"),
+    ("work_control", "work_local_next"),
+    ("m128_loop", "work_queue_next"),
+    ("s3_stream", "work_queue"),
+    ("s3_stream", "work_queue_next"),
 ]
 
 
@@ -49,9 +69,10 @@ def verified_graphs(fns, output, expected, repeats):
     return graphs
 
 
-def time_pairs(graphs, repeats):
+def time_pairs(graphs, repeats, warm_replays=1, timed_replays=2):
     # Adjacent ABBA/BAAB samples reduce the effect of a linear frequency drift.
-    pairs = [(a, b) for a, b in PAIRS if a in graphs and b in graphs]
+    candidates = PAIRS + (TICKET_PAIRS if any(n.startswith("work_") for n in graphs) else [])
+    pairs = [(a, b) for a, b in candidates if a in graphs and b in graphs]
     if not pairs:
         raise ValueError("Paired timing needs both members of at least one comparison")
     samples = {a + " -> " + b: [] for a, b in pairs}
@@ -63,18 +84,19 @@ def time_pairs(graphs, repeats):
             slots = (a, b, b, a) if rnd % 2 == 0 else (b, a, a, b)
             for name in slots:
                 graph = graphs[name]
-                graph.replay()
+                for _ in range(warm_replays):
+                    graph.replay()
                 start = torch.cuda.Event(enable_timing=True)
                 end = torch.cuda.Event(enable_timing=True)
                 start.record()
-                graph.replay()
-                graph.replay()
+                for _ in range(timed_replays):
+                    graph.replay()
                 end.record()
                 pending.append((a, b, name, start, end))
         torch.cuda.synchronize()
         times = {pair: {} for pair in pairs}
         for a, b, name, start, end in pending:
-            times[a, b].setdefault(name, []).append(start.elapsed_time(end) * 1000 / (2 * repeats))
+            times[a, b].setdefault(name, []).append(start.elapsed_time(end) * 1000 / (timed_replays * repeats))
         for (a, b), values in times.items():
             first, second = statistics.mean(values[a]), statistics.mean(values[b])
             samples[a + " -> " + b].append([first, second])
@@ -140,14 +162,14 @@ def validate(libraries, names, shape, seed, independent):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("check", "sanitize", "time", "paired", "profile"))
+    parser.add_argument("mode", choices=("check", "sanitize", "time", "paired", "steady", "profile"))
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--names", default=",".join(VARIANTS))
+    parser.add_argument("--names", default=DEFAULT_NAMES)
     parser.add_argument("--sanitizer-shape", nargs=3, type=int, metavar=("M", "D", "I"))
     args = parser.parse_args()
     names = args.names.split(",")
     torch.set_num_threads(2)
-    libs = {stem: Library(stem) for stem in sorted({v[0] for v in VARIANTS.values()})}
+    libs = {stem: Library(stem) for stem in sorted({VARIANTS[n][0] for n in [*names, "frozen_v6"]})}
     result = dict(shape=SHAPE, device=gpu_state(), mode=args.mode, order=names,
                   scope="FP8 inputs and K128 scales to dense BF16 SwiGLU output, including input scale transpose.")
     if args.mode in ("check", "sanitize"):
@@ -159,10 +181,10 @@ def main():
     else:
         tensors, scratch, guards, output, case_fns = make_case(libs, list(dict.fromkeys([*names, "frozen_v6"])), SHAPE, 4244)
         fns = {name: case_fns[name] for name in names}
-        if args.mode in ("time", "paired"):
+        if args.mode in ("time", "paired", "steady"):
             case_fns["frozen_v6"]()
             expected = output.clone()
-            graphs = verified_graphs(fns, output, expected, 8 if args.mode == "paired" else 1)
+            graphs = verified_graphs(fns, output, expected, 1 if args.mode == "time" else 8)
             result["graph_replay_bitwise"] = names
             warm = torch.cuda.CUDAGraph()
             with torch.cuda.graph(warm):
@@ -172,8 +194,10 @@ def main():
             for _ in range(64):
                 warm.replay()
             torch.cuda.synchronize()
-            if args.mode == "paired":
-                result["comparisons"] = time_pairs(graphs, repeats=8)
+            if args.mode in ("paired", "steady"):
+                warm_replays, timed_replays = (12, 4) if args.mode == "steady" else (1, 2)
+                result["sample_operations"] = {"untimed": 8 * warm_replays, "timed": 8 * timed_replays}
+                result["comparisons"] = time_pairs(graphs, repeats=8, warm_replays=warm_replays, timed_replays=timed_replays)
                 print("paired time change %", {k:round(v["median_paired_change_pct"], 2)
                                                 for k,v in result["comparisons"].items()}, flush=True)
             else:

@@ -1,0 +1,292 @@
+--- a/gemm_work_queue.cu
++++ b/gemm_work_queue.cu
+@@ -28,7 +28,47 @@
+ // 14 = both changes. Modes 12..14 keep the validated mode 9 output protocol.
+ // 15 = mode 12 with packed BF16 SiLU(G) retained across U, then one H output.
+ // Mode 7 was an experimental named-barrier control, withdrawn after racecheck.
+-template <int Chunks, int Stages, int OutputMode = 0>
++// Warp 10 publishes work in the original CTA-local L2-swizzled sequence.
++// A ticket can be reused after all readers copy their metadata to registers.
++// Input stages and the shared output slot retain their existing release rules.
++struct TaskQueue {
++  static constexpr int Depth = 4;
++  struct alignas(16) Work { int m, n; uint64_t scale_offset; };
++  volatile Work entries[Depth];
++  cutlass::arch::ClusterBarrier ready[Depth], free[Depth];
++
++  CUTE_DEVICE void init() {
++    for (int slot = 0; slot < Depth; ++slot) {
++      ready[slot].init(1);
++      free[slot].init(320);  // 256 math threads, 32 load threads, 32 store threads.
++    }
++    cutlass::arch::fence_barrier_init();
++  }
++  CUTE_DEVICE void publish(int sequence, TileCoord tile, int nk) {
++    int slot = sequence % Depth, phase = (sequence / Depth) & 1;
++    if (sequence >= Depth) free[slot].wait(phase ^ 1);
++    entries[slot].m = tile.m;
++    entries[slot].n = tile.n;
++    entries[slot].scale_offset = uint64_t(tile.n) * nk;
++    ready[slot].arrive();
++  }
++  CUTE_DEVICE TileCoord take_tile(int sequence) {
++    int slot = sequence % Depth;
++    ready[slot].wait((sequence / Depth) & 1);
++    TileCoord tile{entries[slot].m, entries[slot].n};
++    free[slot].arrive();
++    return tile;
++  }
++  CUTE_DEVICE uint64_t take_scale_offset(int sequence) {
++    int slot = sequence % Depth;
++    ready[slot].wait((sequence / Depth) & 1);
++    uint64_t offset = entries[slot].scale_offset;
++    free[slot].arrive();
++    return offset;
++  }
++};
++
++template <int Chunks, int Stages, int OutputMode, bool Tickets>
+ struct KStageConfig {
+   static_assert(Chunks == 1 || Chunks == 2);
+   using Layout = decltype(tile_to_shape(GMMA::Layout_K_SW128_Atom<Fp8>{},
+@@ -68,8 +108,13 @@
+     alignas(8) cutlass::arch::ClusterBarrier grant[2], filled;
+     alignas(1024) Bf16 output[OutputElements];
+   };
+-  using Storage = std::conditional_t<WgOutput, WgOutputStorage,
+-      std::conditional_t<OutputMode == 0, InputStorage, SeparateStorage>>;
++  struct QueuedStorage : InputStorage {
++    alignas(8) cutlass::arch::ClusterBarrier grant[2], filled;
++    TaskQueue work;
++    alignas(1024) Bf16 output[OutputElements];
++  };
++  static_assert(sizeof(QueuedStorage) == sizeof(WgOutputStorage));
++  using Storage = std::conditional_t<Tickets, QueuedStorage, WgOutputStorage>;
+   static_assert(sizeof(Storage) <= 227 * 1024);
+ };
+ 
+@@ -145,13 +190,14 @@
+     if (row < m && k + j < nk) dst[size_t(k + j) * pm + row] = tile[threadIdx.x][threadIdx.y + j];
+ }
+ 
+-template <int Chunks, int Stages, bool Tail, int OutputMode, class Tma, int IoUnroll, int MathUnroll>
++template <int Chunks, int Stages, bool Tail, int OutputMode, class Tma, int IoUnroll, int MathUnroll, bool Tickets, bool Lookahead>
+ __global__ __launch_bounds__(384) void gemm_kstage(
+     GemmKStageArgs a, __grid_constant__ const Tma tx,
+     __grid_constant__ const Tma tg, __grid_constant__ const Tma tu,
+     __grid_constant__ const TmaDescriptor ts,
+     __grid_constant__ const TmaDescriptor og, __grid_constant__ const TmaDescriptor ou) {
+-  using C = KStageConfig<Chunks, Stages, OutputMode>;
++  using C = KStageConfig<Chunks, Stages, OutputMode, Tickets>;
++  static_assert(Chunks == 2 && Stages == 3 && OutputMode == 15);
+   using Pipeline = typename C::Pipeline;
+   extern __shared__ __align__(1024) unsigned char buffer[];
+   auto& sm = *reinterpret_cast<typename C::Storage*>(buffer);
+@@ -170,6 +216,7 @@
+   Pipeline pipe(sm.pipeline, pp, Shape<_1, _1, _1>{});
+   if constexpr (C::WgOutput) {
+     if (threadIdx.x == 256) {
++      if constexpr (Tickets) sm.work.init();
+       sm.grant[0].init(1);
+       sm.grant[1].init(1);
+       sm.filled.init(C::SingleOutputArrive ? 1 : 128);  // No transaction bytes.
+@@ -180,6 +227,13 @@
+   auto sw = make_tensor(make_smem_ptr(sm.w), typename C::Layout{});
+   int nk = __shfl_sync(0xffffffff, a.d / 128, 0);
+   int mm = (a.m + 127) / 128, nn = a.n / 128, tasks = mm * nn;
++  int first_work = Tickets ? 0 : int(blockIdx.x);
++  int work_limit = Tickets ? 1 + (tasks - 1 - int(blockIdx.x)) / int(gridDim.x) : tasks;
++  int work_stride = Tickets ? 1 : int(gridDim.x);
++  auto next_tile = [&](int work) {
++    if constexpr (Tickets) return sm.work.take_tile(work);
++    else return tile_coord<true>(work, mm, nn);
++  };
+   // Separate output lets the producer prefetch the next GEMM throughout R2S/S2G.
+   auto* output = [&] {
+     if constexpr (OutputMode == 0) return reinterpret_cast<__nv_bfloat16*>(sm.x);
+@@ -188,14 +242,25 @@
+   bool store_issuer = threadIdx.x < (OutputMode == 3 ? 2 : 1);
+   if (wg == 2) {
+     cutlass::arch::warpgroup_reg_dealloc<40>();
++    if constexpr (Tickets) {
++      if (threadIdx.x >= 320 && threadIdx.x < 352) {
++        if (elected) {
++          for (int sequence = 0; sequence < work_limit; ++sequence) {
++            int task = int(blockIdx.x) + sequence * int(gridDim.x);
++            sm.work.publish(sequence, tile_coord<true>(task, mm, nn), nk);
++          }
++        }
++        return;
++      }
++    }
+     if constexpr (C::WgOutput) {
+       if (threadIdx.x >= 288 && threadIdx.x < 320) {
+         // Keep the bulk-group issuer separate from the input pipeline leader:
+         // input producer_acquire must not block output grants (or vice versa).
+         uint32_t filled_phase = 0;
+ #pragma unroll IoUnroll
+-        for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
+-          auto tile = tile_coord<true>(task, mm, nn);
++        for (int task = first_work; task < work_limit; task += work_stride) {
++          auto tile = next_tile(task);
+ #pragma unroll
+           for (int kind = 0; kind < 2; ++kind) {
+             if constexpr (C::FusedSilu) if (kind == 0) continue;
+@@ -231,8 +296,8 @@
+     auto xd = cx.partition_D(sx), gd = cg.partition_D(sw), ud = cu.partition_D(sw);
+     bool output_pending = false;
+ #pragma unroll IoUnroll
+-    for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
+-      auto tile = tile_coord<true>(task, mm, nn);
++    for (int task = first_work; task < work_limit; task += work_stride) {
++      auto tile = next_tile(task);
+       auto xs = cx.partition_S(local_tile(mx, Shape<_128, _128>{}, make_coord(tile.m, _)));
+       auto gs = cg.partition_S(local_tile(mg, Shape<_128, _128>{}, make_coord(tile.n, _)));
+       auto us = cu.partition_S(local_tile(mu, Shape<_128, _128>{}, make_coord(tile.n, _)));
+@@ -328,8 +393,15 @@
+     float* sg = sm.sg + (C::WgScales ? wg * 256 : 0);
+     float* su = sm.su + (C::WgScales ? wg * 256 : 0);
+ #pragma unroll MathUnroll
+-    for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
+-      auto tile = tile_coord<true>(task, mm, nn);
++    for (int task = first_work; task < work_limit; task += work_stride) {
++      TileCoord tile{};
++      size_t scale_offset;
++      if constexpr (Tickets) {
++        scale_offset = sm.work.take_scale_offset(task);
++      } else {
++        tile = tile_coord<true>(task, mm, nn);
++        scale_offset = size_t(tile.n) * nk;
++      }
+ #pragma unroll
+       for (int kind = 0; kind < 2; ++kind) {
+         clear(acc);
+@@ -345,8 +417,8 @@
+               for (int offset = 0; offset < 256; offset += 128) {
+                 int i = k + lane + offset;
+                 if (i < nk) {
+-                  sg[lane + offset] = a.sg[size_t(tile.n) * nk + i];
+-                  su[lane + offset] = a.su[size_t(tile.n) * nk + i];
++                  sg[lane + offset] = a.sg[scale_offset + i];
++                  su[lane + offset] = a.su[scale_offset + i];
+                 }
+               }
+               cutlass::arch::NamedBarrier::sync(128, wg);
+@@ -354,8 +426,8 @@
+               cutlass::arch::NamedBarrier::sync(256, 0);
+               int i = k + threadIdx.x;
+               if (i < nk) {
+-                sg[threadIdx.x] = a.sg[size_t(tile.n) * nk + i];
+-                su[threadIdx.x] = a.su[size_t(tile.n) * nk + i];
++                sg[threadIdx.x] = a.sg[scale_offset + i];
++                su[threadIdx.x] = a.su[scale_offset + i];
+               }
+               cutlass::arch::NamedBarrier::sync(256, 0);
+             }
+@@ -384,21 +456,25 @@
+               a_scale_0 = kstage_ld_scale(&sm.sx[slot + half][get<0>(coord(0))]);
+               a_scale_1 = kstage_ld_scale(&sm.sx[slot + half][get<0>(coord(2))]);
+             }
+-            mma.accumulate_ = GMMA::ScaleOut::Zero;
+-            warpgroup_fence_operand(part);
+-            warpgroup_arrive();
+-#pragma unroll
+-            for (int kk = 0; kk < 4; ++kk) {
+-              if constexpr (C::DirectDesc) {
+-                a_desc.reg32_[0] = a_stage_lo + half * (128 * 128 / 16) + kk * (32 / 16);
+-                b_desc.reg32_[0] = b_stage_lo + half * (128 * 128 / 16) + kk * (32 / 16);
+-                kstage_wgmma(a_desc, b_desc, part, kk != 0, cute::make_index_sequence<64>{});
+-              } else {
+-                gemm(mma, ra(_, _, kk, slot + half), rb(_, _, kk, slot + half), part);
+-                mma.accumulate_ = GMMA::ScaleOut::One;
++            bool issued_by_previous_task = Lookahead && task != first_work &&
++                                           kind == 0 && k == 0 && half == 0;
++            if (!issued_by_previous_task) {
++              mma.accumulate_ = GMMA::ScaleOut::Zero;
++              warpgroup_fence_operand(part);
++              warpgroup_arrive();
++#pragma unroll
++              for (int kk = 0; kk < 4; ++kk) {
++                if constexpr (C::DirectDesc) {
++                  a_desc.reg32_[0] = a_stage_lo + half * (128 * 128 / 16) + kk * (32 / 16);
++                  b_desc.reg32_[0] = b_stage_lo + half * (128 * 128 / 16) + kk * (32 / 16);
++                  kstage_wgmma(a_desc, b_desc, part, kk != 0, cute::make_index_sequence<64>{});
++                } else {
++                  gemm(mma, ra(_, _, kk, slot + half), rb(_, _, kk, slot + half), part);
++                  mma.accumulate_ = GMMA::ScaleOut::One;
++                }
+               }
+-            }
+-            warpgroup_commit_batch();
++              warpgroup_commit_batch();
++            }
+             float sf0, sf1;
+             if constexpr (!C::EarlyScale) {
+               float ws = kind == 0 ? sg[(k + half) % 256] : su[(k + half) % 256];
+@@ -439,6 +515,25 @@
+               gate_packed[i / 2] = *reinterpret_cast<uint32_t*>(&pair);
+             }
+             continue;  // No G output grant, shared store, or TMA transaction.
++          }
++          if constexpr (Lookahead) {
++            if (task < work_limit - work_stride) {
++              // The producer still issues G(t), U(t), G(t+1) in exactly that
++              // order. U(t) is already in acc; part can start G(t+1) now.
++              pipe.consumer_wait(state);
++              int next_slot = state.index() * Chunks;
++              warpgroup_fence_operand(part);
++              warpgroup_arrive();
++#pragma unroll
++              for (int kk = 0; kk < 4; ++kk) {
++                a_desc.reg32_[0] = a_base_lo + next_slot * (128 * 128 / 16) + kk * 2;
++                b_desc.reg32_[0] = b_base_lo + next_slot * (128 * 128 / 16) + kk * 2;
++                kstage_wgmma(a_desc, b_desc, part, kk != 0, cute::make_index_sequence<64>{});
++              }
++              warpgroup_commit_batch();
++              // The regular first K128 promotion of the next Gate waits for
++              // this group and consumes its part with that ticket's scales.
++            }
+           }
+ #pragma unroll
+           for (int i = 0; i < 64; i += 2) {
+@@ -549,9 +644,10 @@
+   }
+ }
+ 
+-template <int Chunks, int Stages, int OutputMode, int IoUnroll, int MathUnroll>
++template <int Chunks, int Stages, int OutputMode, int IoUnroll, int MathUnroll, bool Tickets, bool Lookahead>
+ int launch_kstage(const GemmKStageArgs& a, cudaStream_t stream) {
+-  using C = KStageConfig<Chunks, Stages, OutputMode>;
++  using C = KStageConfig<Chunks, Stages, OutputMode, Tickets>;
++  static_assert(Chunks == 2 && Stages == 3 && OutputMode == 15);
+   auto layout = typename C::Layout{}(_, _, 0);
+   auto make_load = [&](const Fp8* ptr, int rows) {
+     auto g = make_tensor(make_gmem_ptr(ptr), make_layout(make_shape(rows, a.d), make_stride(a.d, _1{})));
+@@ -579,8 +675,8 @@
+       a.sx, a.sx_transposed, a.m, nk, pm);
+   auto err = cudaGetLastError();
+   if (err != cudaSuccess) return err;
+-  auto kernel = nk % Chunks ? gemm_kstage<Chunks, Stages, true, OutputMode, decltype(tx), IoUnroll, MathUnroll> :
+-                              gemm_kstage<Chunks, Stages, false, OutputMode, decltype(tx), IoUnroll, MathUnroll>;
++  auto kernel = nk % Chunks ? gemm_kstage<Chunks, Stages, true, OutputMode, decltype(tx), IoUnroll, MathUnroll, Tickets, Lookahead> :
++                              gemm_kstage<Chunks, Stages, false, OutputMode, decltype(tx), IoUnroll, MathUnroll, Tickets, Lookahead>;
+   err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(typename C::Storage));
+   if (err != cudaSuccess) return err;
+   int tasks = ((a.m + 127) / 128) * (a.n / 128);
+@@ -592,11 +688,11 @@
+   if (!a || a->m <= 0 || a->n <= 0 || a->d <= 0 || a->n % 128 || a->d % 128 ||
+       !a->up || !a->sx_transposed) return cudaErrorInvalidValue;
+   switch (variant) {
+-    case 1: return launch_kstage<2, 3, 15, 1, 1>(*a, stream);
+-    case 2: return launch_kstage<2, 3, 15, 2, 2>(*a, stream);
+-    case 4: return launch_kstage<2, 3, 15, 4, 4>(*a, stream);
+-    case 5: return launch_kstage<2, 3, 15, 4, 1>(*a, stream);
+-    case 6: return launch_kstage<2, 3, 15, 1, 4>(*a, stream);
++    case 0: return launch_kstage<2, 3, 15, 1, 1, false, false>(*a, stream);
++    case 1: return launch_kstage<2, 3, 15, 1, 1, true, false>(*a, stream);
++    case 2: return launch_kstage<2, 3, 15, 1, 4, true, false>(*a, stream);
++    case 3: return launch_kstage<2, 3, 15, 1, 1, true, true>(*a, stream);
++    case 4: return launch_kstage<2, 3, 15, 1, 1, false, true>(*a, stream);
+     default: return cudaErrorInvalidValue;
+   }
+ }

@@ -7,6 +7,9 @@ From experiments/ffn-h200/task_stream, set FFN_TASK_BUILD to a build output dire
 
 The frozen v6 reference comes from artifacts/ffn-h200/builds in the FFN checkout.
 Set PYTHONPATH to Nsight Compute's extras/python before running summarize.py on the evidence.
+For the swizzled producer-queue comparison, add --consumer-tickets to the build and run with
+--names m128_loop,m128_math4,work_control,work_queue,work_queue_math4,work_queue_next,work_local_next.
+The paired and steady stages alternate ABBA/BAAB with 8 and 96 untimed operations respectively.
 """
 import hashlib
 import io
@@ -60,6 +63,10 @@ METRICS = [
 def run(stages, names, sanitizer_shape):
     response = io.BytesIO()
     results = {}
+    tickets = any(name.startswith("work_") for name in names.split(","))
+    report = "ffn-m128-swizzled-work-queue-next-wgmma-m2048-d4096-i12288-cache" if tickets else REPORT
+    metrics = METRICS + (["launch__shared_mem_per_block", "launch__registers_per_thread",
+                          "smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio"] if tickets else [])
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
         for stage in stages.split(","):
@@ -71,8 +78,8 @@ def run(stages, names, sanitizer_shape):
                 command += ["--sanitizer-shape", *sanitizer_shape.split(",")]
             if stage == "profile":
                 command = ["ncu", "--profile-from-start", "off", "--kernel-name", "regex:^(gemm_kstage|gemm_m256)",
-                           "--clock-control", "none", "--cache-control", "none", "--metrics", ",".join(METRICS),
-                           "-o", str(out/REPORT)] + command
+                           "--clock-control", "none", "--cache-control", "none", "--metrics", ",".join(metrics),
+                           "-o", str(out/report)] + command
             elif mode == "sanitize":
                 command = ["compute-sanitizer", "--tool", stage, "--error-exitcode", "97",
                            "--kernel-name", "kns=gemm_", *command]
@@ -100,7 +107,8 @@ def main(out: str, stages: str = "check,memcheck,synccheck,racecheck,time,profil
          sanitizer_shape: str = ""):
     dest = Path(out).resolve()
     dest.mkdir(parents=True, exist_ok=False)
-    for filename in ("build.json", "gemm_kstage.log", "gemm_m256.log"):
+    manifest = json.loads((build/"build.json").read_text())
+    for filename in ["build.json", *(b["compile_log"] for b in manifest["builds"])]:
         shutil.copyfile(build/filename, dest/filename)
     call = run.spawn(stages, names, sanitizer_shape)
     (dest/"modal.json").write_text(json.dumps(dict(app=app.app_id, call=call.object_id, image=IMAGE,

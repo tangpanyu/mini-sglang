@@ -51,11 +51,20 @@ def main():
             warp_instructions=value("smsp__inst_executed.sum"), tensor_instructions=value("smsp__inst_executed_pipe_tensor.sum"),
             l2_read_sectors=value("lts__t_sectors_op_read.sum"),
             symbol=symbol)
+        for key, metric in (("shared_bytes", "launch__shared_mem_per_block"),
+                            ("registers_per_thread", "launch__registers_per_thread"),
+                            ("barrier_per_issue", "smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio")):
+            if metric in action.metric_names():
+                rows[label][key] = value(metric)
     pairs = {}
     comparisons = [("m128_loop", candidate) for candidate in ("m128_unroll2","m128_unroll4","m128_io4","m128_math4")]
     comparisons += [("m256_whole","m256_split"), ("m256_split","m256_early"),
                     ("s3_drain","s3_stream"), ("s3_stream","s3_stream_early"), ("s3_drain","s3_drain_two_weights")]
+    if (folder/"paired.json").is_file():
+        comparisons = [key.split(" -> ") for key in read("paired")["comparisons"]]
     for before, after in comparisons:
+        if before not in rows or after not in rows:
+            continue
         old, new = rows[before], rows[after]
         diffs = [100*(b/a-1) for a,b in zip(old["round_us"], new["round_us"], strict=True)]
         pairs[before + " -> " + after] = dict(median_time_change_pct=100*(new["graph_us"]/old["graph_us"]-1),
