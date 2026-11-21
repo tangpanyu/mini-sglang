@@ -24,6 +24,8 @@ def main():
     p.add_argument("--cutlass", type=Path, required=True, help="CUTLASS git checkout containing the pinned commit")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--consumer-tickets", action="store_true", help="also build the producer work queue and next-task MMA")
+    p.add_argument("--rolling", action="store_true", help="include the continuous two-group WGMMA and output pipeline")
+    p.add_argument("--packed-output", action="store_true", help="keep the original K256 compute pipeline and defer BF16 output")
     args = p.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -35,11 +37,20 @@ def main():
         shutil.copyfile(SOURCES / name, source / name)
     subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", str(HERE / "task_stream.patch")], cwd=source, check=True)
     stems = ["gemm_kstage", "gemm_m256"]
-    if args.consumer_tickets:
+    if args.consumer_tickets or args.rolling or args.packed_output:
         shutil.copyfile(source / "gemm_kstage.cu", source / "gemm_work_queue.cu")
         subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", str(HERE / "consumer_tickets.patch")],
                        cwd=source, check=True)
         stems.insert(0, "gemm_work_queue")
+    if args.packed_output:
+        shutil.copyfile(source / "gemm_work_queue.cu", source / "gemm_packed_roll.cu")
+        subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", str(HERE / "packed_output.patch")],
+                       cwd=source, check=True)
+        stems.insert(0, "gemm_packed_roll")
+    if args.rolling:
+        shutil.copyfile(HERE / "rolling_ffn.cuh", source / "rolling_ffn.cuh")
+        with (source / "gemm_work_queue.cu").open("a") as f:
+            f.write('\n#include "rolling_ffn.cuh"\n')
     archive = out / "cutlass-include.tar"
     with archive.open("wb") as dst:
         subprocess.run(["git", "-C", args.cutlass, "archive", CUTLASS_REV, "include"], stdout=dst, check=True)
@@ -79,8 +90,12 @@ def main():
     manifest = dict(nvcc=subprocess.check_output([nvcc, "--version"], text=True), cutlass=CUTLASS_REV,
                     patch_sha256=sha(HERE / "task_stream.patch"), input_sha256={n:sha(SOURCES/n) for n in FILES},
                     builds=builds)
-    if args.consumer_tickets:
+    if args.consumer_tickets or args.rolling or args.packed_output:
         manifest["consumer_tickets_sha256"] = sha(HERE / "consumer_tickets.patch")
+    if args.packed_output:
+        manifest["packed_output_sha256"] = sha(HERE / "packed_output.patch")
+    if args.rolling:
+        manifest["rolling_sha256"] = sha(HERE / "rolling_ffn.cuh")
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print([(b["library"], b["sha256"][:12]) for b in builds])
 
