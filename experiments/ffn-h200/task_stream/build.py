@@ -1,12 +1,12 @@
 """Build the H200 ablation against the existing FFN sources in an isolated directory."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
-from pathlib import Path
 import re
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SOURCES = HERE.parent
@@ -26,7 +26,10 @@ def main():
     p.add_argument("--consumer-tickets", action="store_true", help="also build the producer work queue and next-task MMA")
     p.add_argument("--rolling", action="store_true", help="include the continuous two-group WGMMA and output pipeline")
     p.add_argument("--packed-output", action="store_true", help="keep the original K256 compute pipeline and defer BF16 output")
+    p.add_argument("--n256", action="store_true", help="build the paired Gate/Up kernels with the packed-output control")
     args = p.parse_args()
+    if args.n256:
+        args.packed_output = True
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     manifest_path = out / "build.json"
@@ -47,6 +50,12 @@ def main():
         subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", str(HERE / "packed_output.patch")],
                        cwd=source, check=True)
         stems.insert(0, "gemm_packed_roll")
+    if args.n256:
+        shutil.copyfile(HERE / "paired_n256.cuh", source / "paired_n256.cuh")
+        with (source / "gemm_packed_roll.cu").open("a") as f:
+            f.write('\n#include "paired_n256.cuh"\n')
+        if not (args.rolling or args.consumer_tickets):
+            stems = ["gemm_packed_roll"]
     if args.rolling:
         shutil.copyfile(HERE / "rolling_ffn.cuh", source / "rolling_ffn.cuh")
         with (source / "gemm_work_queue.cu").open("a") as f:
@@ -61,7 +70,8 @@ def main():
 
     def build(stem):
         so = out / (stem + ".so")
-        cmd = [str(nvcc), "-std=c++17", "-O3", "-DNDEBUG", "-arch=sm_90a",
+        arch = "-gencode=arch=compute_90a,code=sm_90a" if args.n256 else "-arch=sm_90a"
+        cmd = [str(nvcc), "-std=c++17", "-O3", "-DNDEBUG", arch,
                "--expt-relaxed-constexpr", "--expt-extended-lambda", "-lineinfo",
                "--ptxas-options=-v,--warn-on-spills", "-Xcompiler=-fPIC", "-shared",
                "-I" + str(out / "include"), str(source / (stem + ".cu")), "-o", str(so),
@@ -87,15 +97,17 @@ def main():
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         builds = list(pool.map(build, stems))
-    manifest = dict(nvcc=subprocess.check_output([nvcc, "--version"], text=True), cutlass=CUTLASS_REV,
-                    patch_sha256=sha(HERE / "task_stream.patch"), input_sha256={n:sha(SOURCES/n) for n in FILES},
-                    builds=builds)
+    manifest = {"nvcc": subprocess.check_output([nvcc, "--version"], text=True), "cutlass": CUTLASS_REV,
+                    "patch_sha256": sha(HERE / "task_stream.patch"), "input_sha256": {n:sha(SOURCES/n) for n in FILES},
+                    "builds": builds}
     if args.consumer_tickets or args.rolling or args.packed_output:
         manifest["consumer_tickets_sha256"] = sha(HERE / "consumer_tickets.patch")
     if args.packed_output:
         manifest["packed_output_sha256"] = sha(HERE / "packed_output.patch")
     if args.rolling:
         manifest["rolling_sha256"] = sha(HERE / "rolling_ffn.cuh")
+    if args.n256:
+        manifest["paired_n256_sha256"] = sha(HERE / "paired_n256.cuh")
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print([(b["library"], b["sha256"][:12]) for b in builds])
 
