@@ -1,5 +1,5 @@
 // Included after gemm_packed_roll.cu by build.py --n256. Same task queue,
-// layouts, FP8 scaling, BF16 rounding and output protocol as carry_gate.
+// layouts, FP8 scaling and BF16 rounding as carry_gate.
 // The CTA now keeps both projections live and loads X once per K128.
 namespace paired_n256 {
 // All cluster variants use the same pair of consecutive M tiles. PairOnly
@@ -289,7 +289,11 @@ __global__ __launch_bounds__(384) void paired_gate_up(
   }
 }
 
-template <bool LateGrant, Policy P = Local>
+#include "paired_stream.cuh"
+
+enum class Epilogue { Default, Stream, StreamScalar };
+
+template <bool LateGrant, Policy P = Local, Epilogue E = Epilogue::Default>
 int launch(const GemmKStageArgs& a, cudaStream_t stream) {
   using C = Config<P>;
   auto layout = typename C::Layout{}(_, _, 0);
@@ -314,7 +318,12 @@ int launch(const GemmKStageArgs& a, cudaStream_t stream) {
       encode(&oh, a.up, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a.n, a.m, a.n * 2,
              64, 64, CU_TENSOR_MAP_SWIZZLE_128B) != CUDA_SUCCESS) return cudaErrorInvalidValue;
   auto kernel = paired_gate_up<LateGrant, P, decltype(tx)>;
-  constexpr int bytes = sizeof(typename C::Storage);
+  constexpr bool streaming = E != Epilogue::Default;
+  if constexpr (streaming) {
+    static_assert(P == Local);
+    kernel = paired_stream<E == Epilogue::Stream, decltype(tx)>;
+  }
+  constexpr int bytes = streaming ? sizeof(StreamStorage) : sizeof(typename C::Storage);
   auto err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
   if (err != cudaSuccess) return err;
   kstage_transpose_scales<<<dim3((nk+31)/32, (a.m+31)/32), dim3(32, 8), 0, stream>>>(
@@ -351,6 +360,12 @@ extern "C" int gemm_n256_run(const GemmKStageArgs* a, int variant, cudaStream_t 
   // empty partners and mismatched producer tails by falling back otherwise.
   if (variant >= 9 && variant <= 12 && ((a->m + 127) / 128) % 2)
     return launch<true>(*a, stream);
+  // The streaming path loads two complete 32-float weight-scale rows
+  // with bulk copies. Other D or unaligned rows use the generic pipeline.
+  if ((variant == 24 || variant == 29) &&
+      (a->d != 4096 || ((reinterpret_cast<uintptr_t>(a->sg) |
+                         reinterpret_cast<uintptr_t>(a->su)) & 15)))
+    return launch<true>(*a, stream);
   switch (variant) {
     case 5: return launch<true, Warp>(*a, stream);
     case 6: return launch<true, Post>(*a, stream);
@@ -361,6 +376,8 @@ extern "C" int gemm_n256_run(const GemmKStageArgs* a, int variant, cudaStream_t 
     case 12: return launch<true, MulticastDemand>(*a, stream);
     case 15: return launch<true, Compact>(*a, stream);
     case 16: return launch<true, Dual>(*a, stream);
+    case 24: return launch<true, Local, Epilogue::StreamScalar>(*a, stream);
+    case 29: return launch<true, Local, Epilogue::Stream>(*a, stream);
     default: return cudaErrorInvalidValue;
   }
 }

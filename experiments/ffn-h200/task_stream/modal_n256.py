@@ -23,17 +23,24 @@ if modal.is_local():
     pub = json.loads((public / "build.json").read_text())
     files = [
         build / "gemm_packed_roll.so",
+        build / "gemm_m256.so",
         public / "libpublic_swiglu.so",
         HERE / "bench_n256.py",
         HERE.parent / "bench.py",
         HERE.parent / "bench_gemm_kstage.py",
     ]
     digests = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
-    assert digests[files[0].name] == manifest["builds"][0]["sha256"]
-    assert digests[files[1].name] == pub["sha256"][files[1].name]
+    built = {b["library"]: b["sha256"] for b in manifest["builds"]}
+    for path in files[:2]:
+        assert digests[path.name] == built[path.name]
+    assert digests["libpublic_swiglu.so"] == pub["sha256"]["libpublic_swiglu.so"]
     assert (
         hashlib.sha256((HERE / "paired_n256.cuh").read_bytes()).hexdigest()
         == manifest["paired_n256_sha256"]
+    )
+    assert (
+        hashlib.sha256((HERE / "paired_stream.cuh").read_bytes()).hexdigest()
+        == manifest["paired_stream_sha256"]
     )
     for path in files:
         # Compress the fatbins so the client can use the same upload as for small files.
@@ -75,6 +82,8 @@ def run(stages, rounds, hashes):
                     "97",
                     "--kernel-name",
                     "kns=paired_gate_up",
+                    "--kernel-name",
+                    "kns=paired_stream",
                     *cmd,
                     "sanitize",
                 ]
@@ -89,7 +98,7 @@ def run(stages, rounds, hashes):
                     "--kernel-name-base",
                     "function",
                     "--kernel-name",
-                    "regex:paired_gate_up|gemm_packed_rolling|sm90_fp8_gemm_1d2d",
+                    "regex:paired_gate_up|paired_stream|gemm_m256|gemm_packed_rolling|sm90_fp8_gemm_1d2d",
                     "--clock-control",
                     "none",
                     "--cache-control",

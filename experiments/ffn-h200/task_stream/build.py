@@ -51,11 +51,12 @@ def main():
                        cwd=source, check=True)
         stems.insert(0, "gemm_packed_roll")
     if args.n256:
+        shutil.copyfile(HERE / "paired_stream.cuh", source / "paired_stream.cuh")
         shutil.copyfile(HERE / "paired_n256.cuh", source / "paired_n256.cuh")
         with (source / "gemm_packed_roll.cu").open("a") as f:
             f.write('\n#include "paired_n256.cuh"\n')
         if not (args.rolling or args.consumer_tickets):
-            stems = ["gemm_packed_roll"]
+            stems = ["gemm_packed_roll", "gemm_m256"]
     if args.rolling:
         shutil.copyfile(HERE / "rolling_ffn.cuh", source / "rolling_ffn.cuh")
         with (source / "gemm_work_queue.cu").open("a") as f:
@@ -107,6 +108,7 @@ def main():
     if args.rolling:
         manifest["rolling_sha256"] = sha(HERE / "rolling_ffn.cuh")
     if args.n256:
+        manifest["paired_stream_sha256"] = sha(HERE / "paired_stream.cuh")
         manifest["paired_n256_sha256"] = sha(HERE / "paired_n256.cuh")
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print([(b["library"], b["sha256"][:12]) for b in builds])
