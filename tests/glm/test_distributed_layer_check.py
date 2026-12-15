@@ -10,7 +10,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 from glm_distributed_layer_check import Capture, returned_route_oracle  # noqa: E402
-from glm_layer_parallel_debug import compute_backend, load_layer, make_weights  # noqa: E402
+from glm_layer_parallel_debug import load_layer, make_weights  # noqa: E402
 from minisgl.models.glm_config import GlmConfig  # noqa: E402
 
 
@@ -78,24 +78,26 @@ def test_route_oracle_detects_wrong_rows_with_valid_shapes():
     assert returned_route_oracle(record, down, ids, 1)["max_abs"] > 0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Local CUDA observer check")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+    reason="Native FP8 observer requires SM90+",
+)
 @torch.inference_mode()
-def test_observer_preserves_actual_kernel_output_with_bf16_adapter():
+def test_observer_preserves_native_fp8_output():
     torch.set_num_threads(1)
     c = replace(GlmConfig(), moe_intermediate_size=512, n_routed_experts=8, num_experts_per_tok=4)
     layer = load_layer(c, make_weights(c, 41), 0, 1, 1, "cuda")
     x = torch.randn(3, c.hidden_size, generator=torch.Generator().manual_seed(12)).bfloat16().cuda()
     ids = (torch.arange(12).reshape(3, 4) % 8).cuda()
     weights = torch.full((3, 4), 0.25, device="cuda")
-    # SM86 cannot execute native FP8. This checks observation plumbing using
-    # the existing exact-FP8-values-in-BF16 adapter; no Hopper acceptance.
-    with compute_backend("bf16-dot"):
-        original = layer.experts(x, ids, weights, False)
-        with Capture("native") as capture:
-            observed = layer.experts(x, ids, weights, False)
+    layer.experts.fp8_backend = "native"
+    original = layer.experts(x, ids, weights, False)
+    with Capture("native") as capture:
+        observed = layer.experts(x, ids, weights, False)
     assert torch.equal(original, observed)
     data = capture.data
     assert len(data["mm"]) == len(data["quant"]) == 2
+    assert all(q["q"].dtype == torch.float8_e4m3fn for q in data["quant"])
     assert torch.equal(data["gate_fp32_probe"].bfloat16(), data["mm"][0])
     reconstructed = (data["mm"][1].reshape(3, 4, -1) * weights.cpu()[:, :, None]).sum(1)
     assert torch.equal(reconstructed, data["local_weighted"])

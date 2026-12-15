@@ -20,6 +20,16 @@ from glm_local_collectives import LocalCollectives  # noqa: E402
 from minisgl.models.glm_config import GlmConfig  # noqa: E402
 
 
+def test_trace_uses_the_same_quantizer_as_the_selected_backend():
+    from minisgl.kernel import fp8 as kernel
+    from minisgl.layers import fp8
+
+    with compute_backend("native") as quantize:
+        assert quantize is kernel.quantize
+    with compute_backend("reference") as quantize:
+        assert quantize is fp8.quantize_activation
+
+
 @pytest.mark.parametrize("count", [0, 1, 7, 17])
 @pytest.mark.parametrize("skew", [False, True])
 def test_transport_preserves_token_expert_identity(count, skew):

@@ -15,6 +15,7 @@ from minisgl.llm import LLM
 from minisgl.models.glm5_flash import Glm5FlashForCausalLM, Linear
 from minisgl.models.glm_config import GlmConfig
 from minisgl.models.glm_weight import quantize_glm_fixture
+from minisgl.utils.arch import resolve_sm90_backend
 
 
 @torch.inference_mode()
@@ -63,14 +64,17 @@ def prepare_fixture(directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, default=Path("artifacts/glm/tiny-fp8-debug"))
-    parser.add_argument("--fp8-backend", choices=["reference", "native"], default="reference")
-    parser.add_argument("--attention-backend", choices=["reference", "native"], default="reference")
+    parser.add_argument("--fp8-backend", choices=["reference", "native"], default="native")
+    parser.add_argument("--attention-backend", choices=["reference", "native"], default="native")
     parser.add_argument("--cache", choices=["radix", "naive"], default="radix")
     args = parser.parse_args()
     if not torch.cuda.is_available():
         parser.error("The complete serving path requires CUDA; fp8_debug.py supports CPU Linear")
-    if args.fp8_backend == "native" and torch.cuda.get_device_capability()[0] < 9:
-        parser.error("Native FP8 requires SM90+; use --fp8-backend reference on RTX 3070")
+    try:
+        for backend in (args.fp8_backend, args.attention_backend):
+            resolve_sm90_backend(backend, torch.device("cuda"))
+    except ValueError as exc:
+        parser.error(str(exc))
     torch.set_num_threads(1)
     prepare_fixture(args.model_dir)
 

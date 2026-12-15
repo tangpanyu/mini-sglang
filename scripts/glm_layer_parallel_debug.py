@@ -1,9 +1,7 @@
 """Local, saved-tensor diagnosis of one GLM MoE layer, without multiple GPUs.
 
-Production MoE, Experts, weight_plan, and EP.forward run unchanged. Only the
-collectives are replaced by blocking tensor copies. FP8 reference runs on SM86;
-bf16-dot replays the production Triton indices using EXACT FP8 values widened
-to BF16, not dequantized weights. Neither mode validates Hopper FP8 or NCCL.
+CUDA auto runs the native FP8 kernels. CPU defaults to the PyTorch reference.
+Collectives use blocking tensor copies on one device, so this cannot test NCCL.
 """
 
 import argparse
@@ -24,6 +22,7 @@ from minisgl.layers import fp8
 from minisgl.models.glm5_flash import MLP, Experts, Linear, MoE
 from minisgl.models.glm_config import GlmConfig
 from minisgl.models.glm_weight import weight_plan
+from minisgl.utils.arch import resolve_sm90_backend
 from safetensors import safe_open
 from torch import nn
 
@@ -47,38 +46,24 @@ def compare(a, b):
 
 @contextmanager
 def compute_backend(name):
-    """Serialize expert/projection compute; transport has its own rendezvous."""
+    """Serialize compute and give diagnostic traces the matching quantizer."""
     lock = threading.RLock()
     original_linear, original_experts = fp8.linear, fp8.experts
-    if name == "bf16-dot":
-        from minisgl.kernel import fp8 as kernel
-
-        def quantize(x):
-            q, s = fp8.quantize_activation(x)
-            return q.bfloat16(), s  # E4M3 values are exactly representable in BF16.
+    if name == "native":
+        from minisgl.kernel.fp8 import quantize
+    else:
+        quantize = fp8.quantize_activation
 
     def linear(x, weight, scale, backend="auto", output_dtype=None):
         with lock:
-            if name == "reference":
-                return original_linear(x, weight, scale, "reference", output_dtype)
-            return kernel.linear(x, weight.bfloat16(), scale, output_dtype)
+            return original_linear(x, weight, scale, name, output_dtype)
 
     def experts(x, gu, down, gs, ds, ids, weights, limit, backend="auto", output_dtype=None):
         with lock:
-            if name == "reference":
-                return original_experts(
-                    x, gu, down, gs, ds, ids, weights, limit, "reference", output_dtype
-                )
-            return kernel.experts(
-                x, gu.bfloat16(), down.bfloat16(), gs, ds, ids, weights, limit, output_dtype
-            )
+            return original_experts(x, gu, down, gs, ds, ids, weights, limit, name, output_dtype)
 
     with patch.object(fp8, "linear", linear), patch.object(fp8, "experts", experts):
-        if name == "bf16-dot":
-            with patch.object(kernel, "quantize", quantize):
-                yield
-        else:
-            yield
+        yield quantize
 
 
 def make_weights(c, seed):
@@ -124,6 +109,9 @@ def load_layer(c, weights, rank, size, ep_size, device, dense=False):
                 if isinstance(module, Experts):
                     module.enable_fp8()
                 elif isinstance(module, Linear):
+                    if dense:
+                        # The real dense comparison also uses reference BF16 row partials.
+                        module.fp8_backend = "reference"
                     module.reduce_fp32 = module.shard == 1
                     if not module.fp32 and any(n.endswith("weight_scale_inv") for n in weights):
                         module.enable_fp8()
@@ -192,7 +180,7 @@ def transport_probe(device, count, skew):
     return {"tokens": count, "skew": skew, "bitwise_equal": True}
 
 
-def trace_experts(layer, x, ids, weights):
+def trace_experts(layer, x, ids, weights, quantize):
     """Trace all routes before expert summation; compare production output separately."""
     e = layer.experts
     shape = (*ids.shape,)
@@ -216,7 +204,7 @@ def trace_experts(layer, x, ids, weights):
         )
     g, u = gu.to(x.dtype).chunk(2, -1)
     activation = F.silu(g.clamp(max=e.limit)) * u.clamp(-e.limit, e.limit)
-    q, scale = fp8.quantize_activation(activation.flatten(0, 1))
+    q, scale = quantize(activation.flatten(0, 1))
     return {
         "gate_up_fp32": gu,
         "gate_up_bf16": gu.to(x.dtype),
@@ -286,10 +274,11 @@ def replay_down_groups(layer, full, parts, ids):
     """Keep all 128-wide dots fixed; change ONLY addition parentheses."""
     expert = ids[0, 0].item()
     tokens, choices = torch.where(ids == expert)
-    q = full["activation_q"][tokens, choices]
+    # Widen exactly before advanced indexing, unavailable for FP8 on older Torch.
+    q = full["activation_q"].float()[tokens, choices]
     scales = full["activation_scale"][tokens, choices]
     if any(
-        not torch.equal(part["activation_q"][tokens, choices].float(), shard.float())
+        not torch.equal(part["activation_q"].float()[tokens, choices], shard)
         for part, shard in zip(parts, q.chunk(4, -1))
     ):
         return {"status": "SKIPPED_ACTIVATION_QUANTIZATION_ALREADY_DIFFERS"}
@@ -299,7 +288,7 @@ def replay_down_groups(layer, full, parts, ids):
     for block in range(scales.shape[1]):
         span = slice(block * 128, (block + 1) * 128)
         terms.append(
-            F.linear(q[:, span].float(), weight[:, span].float())
+            F.linear(q[:, span], weight[:, span].float())
             * scales[:, block, None]
             * ws[None, :, block]
         )
@@ -473,14 +462,20 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--shape", choices=("small", "official-width"), default="small")
-    parser.add_argument("--backend", choices=("reference", "bf16-dot"), default="reference")
+    parser.add_argument("--backend", choices=("auto", "reference", "native"), default="auto")
     parser.add_argument("--tokens", type=int, nargs="+", default=[1, 7, 17])
     parser.add_argument("--seeds", type=int, nargs="+", default=[12, 13, 14])
     parser.add_argument("--fixture", type=Path)
     parser.add_argument("--dense-checkpoint", type=Path)
     args = parser.parse_args()
-    if args.backend == "bf16-dot" and args.device != "cuda":
-        parser.error("bf16-dot requires CUDA")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA is unavailable. Use --device cpu for reference.")
+    try:
+        args.backend = resolve_sm90_backend(args.backend, torch.device(args.device))
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.dense_checkpoint and args.backend != "reference":
+        parser.error("--dense-checkpoint requires --backend reference")
     if min(args.tokens) < 1:
         parser.error("Arithmetic cases need at least one token")
     args.output.mkdir(parents=True, exist_ok=False)
@@ -548,7 +543,7 @@ def main():
             report["transport_probes"].append(transport_probe(args.device, count, skew))
     write()
     traced = traced_difference = False
-    with compute_backend(args.backend):
+    with compute_backend(args.backend) as quantize:
         for seed in args.seeds:
             for count in args.tokens:
                 x = (
@@ -578,8 +573,10 @@ def main():
                 print(json.dumps(case), flush=True)
                 first_difference = not traced_difference and case["tp_vs_ep"]["max_abs"] > 0
                 if (not traced and count > 1) or first_difference:
-                    full = trace_experts(serial, x, ids, routing_weights)
-                    parts = [trace_experts(layer, x, ids, routing_weights) for layer in tp]
+                    full = trace_experts(serial, x, ids, routing_weights, quantize)
+                    parts = [
+                        trace_experts(layer, x, ids, routing_weights, quantize) for layer in tp
+                    ]
                     case["stages"] = stage_comparison(full, parts, routing_weights)
                     case["down_fp64_oracle"] = down_oracle(serial, full, parts, ids)
                     if args.backend == "reference":
@@ -616,8 +613,6 @@ def main():
                 write()
     del serial, tp, ep, weights
     if args.dense_checkpoint:
-        if args.backend != "reference":
-            raise ValueError("Real dense comparison uses the reference backend explicitly")
         with compute_backend("reference"):
             report["dense"] = dense_check(args.dense_checkpoint, args.device, args.output)
     report["status"] = "LOCAL_DIAGNOSTIC_COMPLETE_FULL_MODEL_ROOT_CAUSE_OPEN"

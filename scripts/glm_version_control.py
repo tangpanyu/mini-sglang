@@ -312,7 +312,7 @@ def run(args):
     runs.mkdir(exist_ok=False)
     report = {
         "status": "RUNNING",
-        "scope": "Three trained KDA/dense layers, TP1 BF16 RTX 3070, 134 inputs, 20 selected rows",
+        "scope": "Three trained KDA/dense layers, TP1 BF16, 134 inputs, 20 selected rows",
         "official_full_model_acceptance": "NOT_RUN",
         "jobs": [],
         "comparisons": {},

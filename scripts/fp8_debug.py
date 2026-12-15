@@ -10,22 +10,23 @@ import torch
 import torch.nn.functional as F
 from minisgl.layers import fp8
 from minisgl.models.glm5_flash import Linear
+from minisgl.utils.arch import resolve_sm90_backend
 
 
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
-    parser.add_argument("--backend", choices=["reference", "native"], default="reference")
+    parser.add_argument("--backend", choices=["auto", "reference", "native"], default="auto")
     parser.add_argument("--seed", type=int, default=41)
     args = parser.parse_args()
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is unavailable; use --device cpu")
     device = torch.device(args.device)
-    if args.backend == "native" and (
-        device.type != "cuda" or torch.cuda.get_device_capability(device)[0] < 9
-    ):
-        parser.error("Native FP8 requires SM90+; use --backend reference on CPU/RTX 3070")
+    try:
+        args.backend = resolve_sm90_backend(args.backend, device)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # 固定 CPU 随机源，让 CPU/CUDA 调试使用同一份输入。
     generator = torch.Generator(device="cpu").manual_seed(args.seed)

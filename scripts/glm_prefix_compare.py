@@ -79,13 +79,14 @@ def main():
     assert baselines["whole"]["checkpoint_identity"] == baselines["chunk"]["checkpoint_identity"]
     assert baselines["whole"]["config_sha256"] == baselines["chunk"]["config_sha256"]
     provenance = json.loads((root / "trained-alignment-provenance.json").read_text())
-    assert provenance["fixture"]["model.safetensors"]["sha256"] == baselines["whole"][
-        "checkpoint_identity"
-    ]["file_sha256"]["model.safetensors"]
+    assert (
+        provenance["fixture"]["model.safetensors"]["sha256"]
+        == baselines["whole"]["checkpoint_identity"]["file_sha256"]["model.safetensors"]
+    )
     assert provenance["fixture"]["config.json"]["sha256"] == baselines["whole"]["config_sha256"]
     report = {
         "status": "DIAGNOSTIC_COMPLETE_NOT_OFFICIAL_ACCEPTANCE",
-        "scope": "Trained layers 0..2; 20 selected vocabulary rows; TP1 RTX 3070",
+        "scope": "Trained layers 0..2; 20 selected vocabulary rows; TP1",
         "probability_scope": "Renormalized over 20 selected rows only, not the full model distribution",
         "metrics_dtype_device": "CPU FP64; no model computation changed",
         "checkpoint_identity": baselines["whole"]["checkpoint_identity"],
