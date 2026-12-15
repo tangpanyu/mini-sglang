@@ -17,7 +17,7 @@
     "modifications": "Standalone imports only; source has no uncommitted changes."
   },
   "reference_worktree_patch": {
-    "file": "sglang-sm80-reference.patch",
+    "minisgl_git_object": "1d7a1357e55376d3bd59f424078d1763860935b8:python/minisgl/kernel/glm/sglang-sm80-reference.patch",
     "sha256": "15c9be32ed628d543a008d3c1c7dbf3b783763b94c735d7a1d579b6fbbdd0ced",
     "note": "Read-only snapshot of relevant dirty SGLang files consulted for BF16 and state lifecycle. Not applied to or imported by MiniSGLang."
   },
