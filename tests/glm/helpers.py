@@ -33,6 +33,10 @@ def run_tokens(model, ids, chunks, backend="reference"):
     pool = GlmPool(model.config, len(ids) + 8, 2, device, dtype, model.tp_size)
     state = pool.allocate()
     table = torch.arange(len(ids) + 8, device=device, dtype=torch.int32)[None]
+    return forward_chunks(model, ids, chunks, backend, pool, state, table), pool
+
+
+def forward_chunks(model, ids, chunks, backend, pool, state, table):
     logits = []
     start = 0
     for count in chunks:
@@ -43,9 +47,9 @@ def run_tokens(model, ids, chunks, backend="reference"):
         pool.reserve_groups(state, end)
         logits.append(
             model.forward_tokens(
-                ids[start:end].to(device), [req], pool, table, table[0, start:end], backend
+                ids[start:end].to(table.device), [req], pool, table, table[0, start:end], backend
             )
         )
         start = end
     assert start == len(ids)
-    return torch.cat(logits), pool
+    return torch.cat(logits)

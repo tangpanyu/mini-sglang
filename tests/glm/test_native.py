@@ -1,10 +1,11 @@
 import pytest
 import torch
+from minisgl.kvcache.glm_pool import GlmPool
 from minisgl.layers import glm_ops as ops
 from minisgl.models.glm5_flash import Experts, Glm5FlashForCausalLM
 from minisgl.models.glm_config import GlmConfig
 
-from .helpers import run_tokens
+from .helpers import forward_chunks, run_tokens
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -128,10 +129,18 @@ def test_hopper_pruned_dsa():
     finally:
         torch.set_default_dtype(old)
     model.initialize_dummy("cuda")
-    from scripts.glm_tp_check import evaluate
-
     ids = torch.arange(129) % c.vocab_size
-    a = evaluate(model, ids, [129], "reference")
-    b = evaluate(model, ids, [63, 1, 1, 62, 1, 1], "native")
-    torch.testing.assert_close(a["logits"], b["logits"], rtol=0.05, atol=0.025)
-    torch.testing.assert_close(a["index"], b["index"], rtol=0, atol=0)
+    # Use the same non-contiguous physical slots for whole and chunked prefill.
+    size = len(ids) + 8
+    table = torch.randperm(size, generator=torch.Generator().manual_seed(17)).cuda()[None]
+
+    def evaluate(chunks, backend):
+        pool = GlmPool(c, size, 1, table.device, torch.bfloat16, model.tp_size)
+        state = pool.allocate()
+        logits = forward_chunks(model, ids, chunks, backend, pool, state, table)
+        return logits.cpu(), pool.index_keys[:, state.index_slots].cpu()
+
+    ref, ref_index = evaluate([129], "reference")
+    actual, index = evaluate([63, 1, 1, 62, 1, 1], "native")
+    torch.testing.assert_close(actual, ref, rtol=0.05, atol=0.025)
+    torch.testing.assert_close(index, ref_index, rtol=0, atol=0)

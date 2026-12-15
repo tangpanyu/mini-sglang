@@ -42,7 +42,6 @@ glm = [
     "tilelang==0.1.12",
     "einops>=0.8",
 ]
-modal = ["modal==1.5.5"]
 dev = [
     "pytest>=6.0",
     "pytest-cov>=2.0",
