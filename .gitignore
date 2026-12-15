@@ -7,3 +7,18 @@ htmlcov/
 artifacts/
 /models/
 *.egg-info/
+
+# Local experiments, diagnostics and profiler output
+/experiments/ffn-h200/
+/tools/sass-viewer/
+/scripts/
+/profile/
+/profiles/
+/reports/
+/results/
+/outputs/
+*.ncu-rep
+*.nsys-rep
+*.cubin
+*.sqlite
+*.sqlite-*

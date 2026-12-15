@@ -1,3 +1,2 @@
-experiments/ffn-h200/task_stream/packed_output.patch whitespace=-blank-at-eol
 # Preserve the extracted upstream source's trailing blank line.
 python/minisgl/kernel/glm/mhc_sglang.py whitespace=-blank-at-eof
