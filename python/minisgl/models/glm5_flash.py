@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from minisgl.layers import fp8
 from minisgl.layers import glm_ops as ops
+from minisgl.utils.arch import resolve_sm90_backend
 from torch import nn
 
 from .glm_config import GlmConfig
@@ -47,7 +48,7 @@ class Linear(nn.Module):
 
     def _unquantized(self, x):
         if self.reduce_fp32:
-            if fp8.native_available(x) and self.fp8_backend != "reference":
+            if resolve_sm90_backend(self.fp8_backend, x.device) == "native":
                 from minisgl.kernel.fp8 import unquantized_linear_fp32
 
                 return unquantized_linear_fp32(x, self.weight)
@@ -451,7 +452,7 @@ class Glm5FlashForCausalLM(nn.Module):
         )
         self.model.norm = Norm(c.hidden_size, c.rms_norm_eps)
         self.lm_head = Linear(c.hidden_size, c.vocab_size, rank, size, 0)
-        self.backend = "reference"
+        self.backend = "auto"
         if c.quantization is not None:
             self._configure_fp8()
 
@@ -509,9 +510,8 @@ class Glm5FlashForCausalLM(nn.Module):
         return self
 
     def forward_tokens(self, input_ids, reqs, pool, page_table, out_loc, backend=None):
-        native = (backend or self.backend) == "native"
-        if native and not input_ids.is_cuda:
-            raise ValueError("Native GLM operators require CUDA")
+        backend = self.backend if backend is None else backend
+        native = resolve_sm90_backend(backend, input_ids.device) == "native"
         states = [r.kv for r in reqs]
         offsets = [0]
         for req in reqs:

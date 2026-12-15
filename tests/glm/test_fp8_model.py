@@ -4,7 +4,7 @@ from dataclasses import replace
 import pytest
 import torch
 from minisgl.layers.fp8 import DTYPE, Fp8Config
-from minisgl.models.glm5_flash import Glm5FlashForCausalLM
+from minisgl.models.glm5_flash import Glm5FlashForCausalLM, Linear
 from minisgl.models.glm_config import GlmConfig
 from minisgl.models.glm_weight import load_glm_weights, quantize_glm_fixture, weight_plan
 from safetensors.torch import load_file, save_file
@@ -74,6 +74,19 @@ def test_config_roundtrip_and_model_storage(checkpoint):
     assert model.model.layers[3].mlp.gate.weight.dtype == torch.float32
     assert model.model.layers[3].self_attn.kv_b_proj.weight.dtype == torch.bfloat16
     assert model.model.embed_tokens.weight.dtype == torch.bfloat16
+
+
+def test_mixed_bf16_row_projection_respects_native_selection():
+    layer = Linear(128, 128, shard=1).bfloat16()
+    layer.reduce_fp32 = True
+    with torch.no_grad():
+        layer.weight.fill_(1)
+    x = torch.ones(1, 128, dtype=torch.bfloat16)
+    layer.fp8_backend = "native"
+    with pytest.raises(ValueError, match="SM90"):
+        layer(x)
+    layer.fp8_backend = "reference"
+    torch.testing.assert_close(layer(x), torch.full_like(x, 128))
 
 
 @pytest.mark.parametrize("size", [1, 2])

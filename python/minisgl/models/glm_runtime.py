@@ -3,6 +3,7 @@
 import torch
 from minisgl.engine.model_runner import ModelRunner
 from minisgl.utils import torch_dtype
+from minisgl.utils.arch import resolve_sm90_backend
 
 from .glm5_flash import Glm5FlashForCausalLM
 
@@ -17,8 +18,7 @@ class GlmModelRunner(ModelRunner):
             raise ValueError(
                 "GLM serving requires BF16 activations; FP8 weight dtype comes from quantization_config"
             )
-        if config.attention_backend not in ("auto", "reference", "native"):
-            raise ValueError("GLM attention_backend must be auto, reference or native")
+        self.backend = resolve_sm90_backend(config.attention_backend, device)
         if config.mamba_track_interval <= 0 or config.mamba_track_interval % 64:
             raise ValueError("GLM mamba_track_interval must be a positive multiple of 64")
         if config.max_forward_len < config.mamba_track_interval:
@@ -41,12 +41,7 @@ class GlmModelRunner(ModelRunner):
                 ep_size=self.config.ep_size,
                 ep_timeout=self.config.distributed_timeout,
             )
-        backend = self.config.attention_backend
-        model.backend = (
-            ("native" if torch.cuda.get_device_capability(self.device)[0] >= 9 else "reference")
-            if backend == "auto"
-            else backend
-        )
+        model.backend = self.backend
         if self.config.use_dummy_weight:
             model.initialize_dummy(self.device)
         else:

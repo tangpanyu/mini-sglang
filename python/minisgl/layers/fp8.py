@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
+from minisgl.utils.arch import resolve_sm90_backend
 
 BLOCK = 128
 DTYPE = torch.float8_e4m3fn
@@ -81,10 +82,6 @@ def dequantize_weight(weight, scale):
     return weight.float() * scale.repeat_interleave(BLOCK, 0).repeat_interleave(BLOCK, 1)[:n, :k]
 
 
-def native_available(x):
-    return x.is_cuda and torch.cuda.get_device_capability(x.device)[0] >= 9
-
-
 def _validate(x, weight, scale):
     if x.ndim != 2 or weight.ndim != 2 or x.shape[1] != weight.shape[1]:
         raise ValueError("FP8 linear expects X[M,K], W[N,K]")
@@ -100,12 +97,7 @@ def _validate(x, weight, scale):
 
 def linear(x, weight, scale, backend="auto", output_dtype=None):
     _validate(x, weight, scale)
-    if backend not in ("auto", "reference", "native"):
-        raise ValueError(f"Unknown FP8 backend {backend}")
-    use_native = native_available(x) if backend == "auto" else backend == "native"
-    if use_native:
-        if not native_available(x):
-            raise ValueError("Native FP8 requires an NVIDIA SM90+ GPU")
+    if resolve_sm90_backend(backend, x.device) == "native":
         from minisgl.kernel.fp8 import linear as kernel
 
         return kernel(x, weight, scale, output_dtype)
@@ -133,11 +125,7 @@ def experts(
     backend="auto",
     output_dtype=None,
 ):
-    if backend not in ("auto", "reference", "native"):
-        raise ValueError(f"Unknown FP8 backend {backend}")
-    if backend == "native" or (backend == "auto" and native_available(x)):
-        if not native_available(x):
-            raise ValueError("Native FP8 requires an NVIDIA SM90+ GPU")
+    if resolve_sm90_backend(backend, x.device) == "native":
         from minisgl.kernel.fp8 import experts as kernel
 
         return kernel(

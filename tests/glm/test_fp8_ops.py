@@ -2,6 +2,21 @@ import pytest
 import torch
 import torch.nn.functional as F
 from minisgl.layers import fp8
+from minisgl.utils.arch import resolve_sm90_backend
+
+
+def test_auto_never_emulates_fp8_on_cuda(monkeypatch):
+    capabilities = {0: (8, 6), 1: (9, 0)}
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: capabilities[d.index])
+    for backend in ("auto", "native"):
+        with pytest.raises(ValueError, match="SM90"):
+            resolve_sm90_backend(backend, torch.device("cuda:0"))
+        assert resolve_sm90_backend(backend, torch.device("cuda:1")) == "native"
+    assert resolve_sm90_backend("reference", torch.device("cuda:0")) == "reference"
+    assert resolve_sm90_backend("reference", torch.device("cuda:1")) == "reference"
+    assert resolve_sm90_backend("auto", torch.device("cpu")) == "reference"
+    with pytest.raises(ValueError, match="Unknown backend"):
+        resolve_sm90_backend("typo", torch.device("cpu"))
 
 
 def test_quantization_contract_and_exclusions():

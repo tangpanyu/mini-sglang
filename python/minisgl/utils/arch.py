@@ -27,3 +27,20 @@ def is_sm90_supported() -> bool:
 
 def is_sm100_supported() -> bool:
     return is_arch_supported(10, 0)
+
+
+def resolve_sm90_backend(backend: str, device) -> str:
+    """Keep CPU fixtures usable and require native kernels for CUDA auto."""
+    if backend == "reference" or (backend == "auto" and device.type == "cpu"):
+        return "reference"
+    if backend not in ("auto", "native"):
+        raise ValueError(f"Unknown backend {backend!r}. Choose auto, native or reference.")
+
+    import torch
+
+    if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] < 9:
+        raise ValueError(
+            "Native execution requires an NVIDIA SM90+ GPU. "
+            "Select reference explicitly for a numerical comparison."
+        )
+    return "native"
